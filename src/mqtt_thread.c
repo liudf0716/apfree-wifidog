@@ -309,8 +309,17 @@ void thread_mqtt(void *arg)
    	
 	
 	if (use_tls) {
-		const char *ca_path = (cafile && *cafile) ? cafile : "/etc/ssl/certs/ca-certificates.crt";
-		int tls_rc = mosquitto_tls_set(mosq, ca_path, NULL, NULL, NULL, NULL);
+		int tls_insecure = 0;
+		LOCK_CONFIG();
+		if (config)
+			tls_insecure = config->tls_insecure ? 1 : 0;
+		UNLOCK_CONFIG();
+
+		const char *ca_path = (cafile && *cafile) ? cafile
+			: ((access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) ? "/etc/ssl/certs/ca-certificates.crt" : NULL);
+		const char *capath_dir = (!cafile || !*cafile) && (access("/etc/ssl/certs", R_OK | X_OK) == 0)
+			? "/etc/ssl/certs" : NULL;
+		int tls_rc = mosquitto_tls_set(mosq, ca_path, capath_dir, NULL, NULL, NULL);
 		if (tls_rc != MOSQ_ERR_SUCCESS) {
 			debug(LOG_ERR, "mosquitto_tls_set failed for MQTTS: rc=%d (%s)", tls_rc, mosquitto_strerror(tls_rc));
 			pthread_mutex_lock(&mqtt_client_lock);
@@ -325,11 +334,12 @@ void thread_mqtt(void *arg)
 			return;
 		}
 
-		int insecure_rc = mosquitto_tls_insecure_set(mosq, false);
+		int insecure_rc = mosquitto_tls_insecure_set(mosq, tls_insecure ? true : false);
 		if (insecure_rc != MOSQ_ERR_SUCCESS) {
 			debug(LOG_WARNING, "mosquitto_tls_insecure_set failed: rc=%d (%s)", insecure_rc, mosquitto_strerror(insecure_rc));
 		}
-		debug(LOG_INFO, "MQTT transport: MQTTS (TLS enabled), broker=%s:%d", host, port);
+		debug(LOG_INFO, "MQTT transport: MQTTS (TLS %s), broker=%s:%d",
+		      tls_insecure ? "insecure" : "verified", host, port);
 	} else {
 		debug(LOG_INFO, "MQTT transport: MQTT (plain TCP), broker=%s:%d", host, port);
 	}

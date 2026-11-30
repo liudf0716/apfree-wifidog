@@ -2700,3 +2700,95 @@ get_sys_info(struct sys_info *info)
 		}
 	}
 }
+
+int
+wd_ssl_ctx_setup_client(SSL_CTX *ctx, const char *cafile, int insecure)
+{
+	if (!ctx)
+		return -1;
+
+	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+
+	if (insecure) {
+		SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+		return 0;
+	}
+
+	int ca_loaded = 0;
+	if (cafile && cafile[0]) {
+		if (SSL_CTX_load_verify_locations(ctx, cafile, NULL) == 1)
+			ca_loaded = 1;
+		else
+			debug(LOG_WARNING, "Failed to load CA bundle '%s'", cafile);
+	} else {
+		if (SSL_CTX_set_default_verify_paths(ctx) == 1)
+			ca_loaded = 1;
+		if (access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
+			if (SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt",
+							  access("/etc/ssl/certs", R_OK | X_OK) == 0 ? "/etc/ssl/certs" : NULL) == 1)
+				ca_loaded = 1;
+		} else if (access("/etc/ssl/certs", R_OK | X_OK) == 0) {
+			if (SSL_CTX_load_verify_locations(ctx, NULL, "/etc/ssl/certs") == 1)
+				ca_loaded = 1;
+		}
+	}
+
+	if (!ca_loaded) {
+		debug(LOG_WARNING, "No system CA store loaded; outbound TLS verification will fail for untrusted certs");
+	}
+
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+	return 0;
+}
+
+int
+wd_ssl_setup_host_verify(SSL *ssl, const char *host, int insecure)
+{
+	if (!ssl || !host || !host[0])
+		return -1;
+
+	char ip_buf[INET6_ADDRSTRLEN] = {0};
+	const char *verify_target = host;
+	size_t hlen = strlen(host);
+	if (hlen >= 4 && host[0] == '[' && host[hlen - 1] == ']') {
+		if (hlen - 2 >= sizeof(ip_buf))
+			return -1;
+		memcpy(ip_buf, host + 1, hlen - 2);
+		ip_buf[hlen - 2] = '\0';
+		if (!is_valid_ip6(ip_buf))
+			return -1;
+		verify_target = ip_buf;
+	}
+
+	int is_ip = is_valid_ip(verify_target) || is_valid_ip6(verify_target);
+	if (!is_ip) {
+		if (SSL_set_tlsext_host_name(ssl, verify_target) != 1) {
+			debug(LOG_ERR, "SSL_set_tlsext_host_name failed for %s", verify_target);
+			return -1;
+		}
+	}
+
+	if (insecure) {
+		SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
+		return 0;
+	}
+
+	SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+	X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+	if (!param) {
+		debug(LOG_ERR, "SSL_get0_param failed for %s", verify_target);
+		return -1;
+	}
+	if (is_ip) {
+		if (X509_VERIFY_PARAM_set1_ip_asc(param, verify_target) != 1) {
+			debug(LOG_ERR, "X509_VERIFY_PARAM_set1_ip_asc failed for %s", verify_target);
+			return -1;
+		}
+	} else {
+		if (X509_VERIFY_PARAM_set1_host(param, verify_target, 0) != 1) {
+			debug(LOG_ERR, "X509_VERIFY_PARAM_set1_host failed for %s", verify_target);
+			return -1;
+		}
+	}
+	return 0;
+}

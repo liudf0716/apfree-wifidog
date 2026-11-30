@@ -724,6 +724,7 @@ test_config_and_secrets(void)
 	s_config *cfg = config_get_config();
 	EXPECT_TRUE(cfg->privileged_ops_secret == NULL,
 		    "privileged_ops_secret defaults to NULL (no hardcoded secret)");
+	EXPECT_EQ_INT(cfg->tls_insecure, 0, "tls_insecure defaults to 0");
 
 	char conf_path[256];
 	snprintf(conf_path, sizeof(conf_path), "%s/wifidogx_test.conf", g_tmp_dir);
@@ -735,6 +736,7 @@ test_config_and_secrets(void)
 			"   \n"
 			"# comment\n"
 			"DeviceID test-cfg-01\n"
+			"TlsInsecure 1\n"
 			"PrivilegedOpsSecret my-strong-test-secret\n"
 			"TrustedMACList aa:bb:cc:dd:ee:01,aa:bb:cc:dd:ee:02\n"
 			"TrustedIpList 192.168.50.0/24,123456789012345678901234567890/24\n");
@@ -745,6 +747,7 @@ test_config_and_secrets(void)
 	cfg->configfile = safe_strdup(conf_path);
 	config_read();
 
+	EXPECT_EQ_INT(cfg->tls_insecure, 1, "TlsInsecure parsed");
 	EXPECT_TRUE(cfg->privileged_ops_secret && strcmp(cfg->privileged_ops_secret, "my-strong-test-secret") == 0,
 		    "PrivilegedOpsSecret parsed");
 	EXPECT_TRUE(is_trusted_mac("aa:bb:cc:dd:ee:01"), "TrustedMACList entry 1 parsed");
@@ -766,6 +769,7 @@ test_config_and_secrets(void)
 	cfg->device_id = NULL;
 	free(cfg->configfile);
 	cfg->configfile = old_cfgfile;
+	cfg->tls_insecure = 0;
 	unlink(conf_path);
 }
 
@@ -1605,8 +1609,8 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 	usleep(40000);
 	debugconf.debuglevel = saved_dbg;
 
-	/* 3. HTTPS portal_cache verification check (self-signed rejected by default) */
-	tls_srv_ctx_t *tsrv = start_loopback_tls_server(srv_cert_pem, srv_key_pem, 1);
+	/* 3. HTTPS portal_cache verification check (self-signed rejected when tls_insecure=0, accepted when 1) */
+	tls_srv_ctx_t *tsrv = start_loopback_tls_server(srv_cert_pem, srv_key_pem, 2);
 	pthread_t tt;
 	pthread_create(&tt, NULL, tls_loopback_server_fn, tsrv);
 
@@ -1614,11 +1618,30 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 	snprintf(https_url, sizeof(https_url), "https://127.0.0.1:%u/logo.png", tsrv->port);
 	portal_cache_make_key("ch1", https_url, https_key, sizeof(https_key));
 
-	EXPECT_EQ_INT(portal_cache_download("ch1", https_url, 60), 0, "schedule HTTPS fetch");
+	LOCK_CONFIG();
+	config_get_config()->tls_insecure = 0;
+	UNLOCK_CONFIG();
+	EXPECT_EQ_INT(portal_cache_download("ch1", https_url, 60), 0, "schedule HTTPS fetch (tls_insecure=0)");
 	usleep(120000);
 	portal_cache_entry_t *e_strict = portal_cache_lookup(https_key);
 	EXPECT_TRUE(e_strict && e_strict->state != CACHE_READY,
-		    "portal_cache HTTPS rejected untrusted self-signed cert");
+		    "portal_cache HTTPS rejected untrusted self-signed cert when tls_insecure=0");
+
+	LOCK_CONFIG();
+	config_get_config()->tls_insecure = 1;
+	UNLOCK_CONFIG();
+	EXPECT_EQ_INT(portal_cache_download("ch1", https_url, 60), 0, "schedule HTTPS fetch (tls_insecure=1)");
+	for (int i = 0; i < 40; i++) {
+		portal_cache_entry_t *e_insec = portal_cache_lookup(https_key);
+		if (e_insec && e_insec->state == CACHE_READY) break;
+		usleep(10000);
+	}
+	portal_cache_entry_t *e_insec = portal_cache_lookup(https_key);
+	EXPECT_TRUE(e_insec && e_insec->state == CACHE_READY,
+		    "portal_cache HTTPS succeeded when tls_insecure=1");
+	LOCK_CONFIG();
+	config_get_config()->tls_insecure = 0;
+	UNLOCK_CONFIG();
 
 	tsrv->stop = 1;
 	int wake = tcp_connect_loopback(tsrv->port);
@@ -1637,6 +1660,85 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 	evhttp_free(origin_http);
 	event_base_free(portal_base);
 	event_base_free(base);
+}
+
+/* Live TLS peer CA + SAN hostname/IP verification */
+static int
+try_tls_client_handshake(uint16_t port, const char *ca_pem, const char *verify_host, int insecure)
+{
+	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+	if (!ctx) return -1;
+	if (wd_ssl_ctx_setup_client(ctx, ca_pem, insecure) != 0) {
+		SSL_CTX_free(ctx);
+		return -1;
+	}
+	int fd = tcp_connect_loopback(port);
+	if (fd < 0) {
+		SSL_CTX_free(ctx);
+		return -1;
+	}
+	SSL *ssl = SSL_new(ctx);
+	if (!ssl || wd_ssl_setup_host_verify(ssl, verify_host, insecure) != 0) {
+		if (ssl) SSL_free(ssl);
+		close(fd);
+		SSL_CTX_free(ctx);
+		return -1;
+	}
+	SSL_set_fd(ssl, fd);
+	int ok = (SSL_connect(ssl) == 1) ? 0 : -1;
+	if (ok == 0) {
+		const char req[] = "GET / HTTP/1.0\r\n\r\n";
+		SSL_write(ssl, req, (int)sizeof(req) - 1);
+		SSL_shutdown(ssl);
+	}
+	SSL_free(ssl);
+	close(fd);
+	SSL_CTX_free(ctx);
+	return ok;
+}
+
+static void
+test_tls_peer_and_hostname_verification(const char *ca_pem, const char *srv_cert_pem, const char *srv_key_pem)
+{
+	tls_srv_ctx_t *tsrv = start_loopback_tls_server(srv_cert_pem, srv_key_pem, 8);
+	pthread_t tt;
+	pthread_create(&tt, NULL, tls_loopback_server_fn, tsrv);
+
+	/* 1. Untrusted CA (system CA doesn't contain our temp test CA) -> MUST FAIL */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, NULL, "good.aw.test", 0), -1,
+		      "untrusted test CA rejected when insecure=0");
+
+	/* 2. Valid CA + wrong hostname -> MUST FAIL */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, ca_pem, "wrong.aw.test", 0), -1,
+		      "mismatched hostname rejected when insecure=0");
+
+	/* 3. Valid CA + matching DNS SAN -> MUST SUCCEED */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, ca_pem, "good.aw.test", 0), 0,
+		      "valid CA + matching SAN DNS passes verification");
+
+	/* 4. Valid CA + matching IPv4 SAN -> MUST SUCCEED */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, ca_pem, "127.0.0.1", 0), 0,
+		      "valid CA + matching SAN IPv4 passes verification");
+
+	/* 5. Valid CA + matching bare & bracketed IPv6 SAN -> MUST SUCCEED */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, ca_pem, "::1", 0), 0,
+		      "valid CA + matching bare IPv6 SAN passes verification");
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, ca_pem, "[::1]", 0), 0,
+		      "valid CA + matching bracketed IPv6 SAN passes verification");
+
+	/* 6. Valid CA + mismatched bracketed IPv6 -> MUST FAIL */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, ca_pem, "[2001:db8::99]", 0), -1,
+		      "mismatched bracketed IPv6 SAN rejected when insecure=0");
+
+	/* 7. Untrusted CA + wrong host with insecure=1 -> SUCCEEDS (compat option) */
+	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, NULL, "wrong.aw.test", 1), 0,
+		      "tls_insecure=1 allows compat bypass");
+
+	tsrv->stop = 1;
+	pthread_join(tt, NULL);
+	close(tsrv->listen_fd);
+	SSL_CTX_free(tsrv->srv_ctx);
+	free(tsrv);
 }
 
 /* dns_snoop concurrent captive_map_fd locking + EBADF reopen */
@@ -1818,7 +1920,7 @@ main(void)
 	snprintf(srv_cert_pem, sizeof(srv_cert_pem), "%s/srv.pem", g_tmp_dir);
 	snprintf(srv_key_pem, sizeof(srv_key_pem), "%s/srv.key", g_tmp_dir);
 	EXPECT_EQ_INT(generate_test_ca_and_leaf(ca_pem, srv_cert_pem, srv_key_pem,
-						 "DNS:good.aw.test,IP:127.0.0.1"),
+						 "DNS:good.aw.test,IP:127.0.0.1,IP:0:0:0:0:0:0:0:1"),
 		      0, "generate ephemeral test CA & leaf cert");
 
 	test_config_and_secrets();
@@ -1830,6 +1932,7 @@ main(void)
 	test_signal_waitpid_and_no_echild_masking();
 	test_network_helpers_and_http_redirects();
 	test_portal_cache_security_and_https(srv_cert_pem, srv_key_pem);
+	test_tls_peer_and_hostname_verification(ca_pem, srv_cert_pem, srv_key_pem);
 	test_dns_snoop_locking();
 	test_wdctl_unix_socket_security_and_commands();
 

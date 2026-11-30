@@ -1099,25 +1099,18 @@ create_ws_bufferevent(void)
 			return NULL;
 		}
 
-		// Set SNI / hostname or IP SAN verification
-		struct in_addr addr4;
-		struct in6_addr addr6;
-		int is_ip = (inet_pton(AF_INET, ws_server->hostname, &addr4) == 1 ||
-			     inet_pton(AF_INET6, ws_server->hostname, &addr6) == 1);
-		if (!is_ip) {
-			if (!SSL_set_tlsext_host_name(ssl, ws_server->hostname) ||
-			    SSL_set1_host(ssl, ws_server->hostname) != 1) {
-				debug(LOG_ERR, "SSL hostname setup failed in create_ws_bufferevent for %s", ws_server->hostname);
-				SSL_free(ssl);
-				return NULL;
-			}
-		} else {
-			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-			if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, ws_server->hostname) != 1) {
-				debug(LOG_ERR, "SSL IP verify setup failed in create_ws_bufferevent for %s", ws_server->hostname);
-				SSL_free(ssl);
-				return NULL;
-			}
+		int tls_insecure = 0;
+		LOCK_CONFIG();
+		s_config *cfg = config_get_config();
+		if (cfg)
+			tls_insecure = cfg->tls_insecure ? 1 : 0;
+		UNLOCK_CONFIG();
+
+		// Set SNI and hostname/IP verification
+		if (wd_ssl_setup_host_verify(ssl, ws_server->hostname, tls_insecure) != 0) {
+			debug(LOG_ERR, "wd_ssl_setup_host_verify failed in create_ws_bufferevent for hostname %s", ws_server->hostname);
+			SSL_free(ssl);
+			return NULL;
 		}
 		
 		// Create SSL bufferevent
@@ -1363,9 +1356,14 @@ setup_ssl(const char *hostname) // hostname parameter is no longer strictly need
 		return -1;
 	}
 
-	SSL_CTX_set_min_proto_version(ssl_state.ctx, TLS1_2_VERSION);
-	SSL_CTX_set_default_verify_paths(ssl_state.ctx);
-	SSL_CTX_set_verify(ssl_state.ctx, SSL_VERIFY_PEER, NULL);
+	int tls_insecure = 0;
+	LOCK_CONFIG();
+	s_config *cfg = config_get_config();
+	if (cfg)
+		tls_insecure = cfg->tls_insecure ? 1 : 0;
+	UNLOCK_CONFIG();
+
+	wd_ssl_ctx_setup_client(ssl_state.ctx, NULL, tls_insecure);
 
 	// The SSL object (ssl_state.ssl) will be created per connection in create_ws_bufferevent.
 	// SNI + peer/hostname verification will also be called there.
