@@ -27,6 +27,7 @@
 #include "portal_ticket.h"
 #include "roam_sync.h"
 #include "bpf_qos.h"
+#include <event2/thread.h>
 
 /* Global mutexes and buffers */
 pthread_mutex_t g_resource_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -52,7 +53,6 @@ static const int signals[] = {
     SIGHUP,     /* Hangup */
     SIGINT,     /* Interrupt */
     SIGPIPE,    /* Broken pipe */
-    SIGCHLD,    /* Child status changed */
     SIGUSR1     /* User-defined signal 1 */
 };
 static struct event *sev[sizeof(signals)/sizeof(int)];
@@ -234,29 +234,6 @@ append_x_restartargv(void)
     safe_asprintf(&(restartargv[i++]), "%d", getpid());
 }
 
-/**
- * @brief Handler for SIGCHLD signals to reap zombie child processes
- * 
- * This function is called when a child process terminates. It performs
- * non-blocking waits to collect the exit status of any terminated
- * child processes, preventing them from becoming zombies.
- * 
- * @param s Signal number (unused but required by signal handler signature)
- */
-void
-sigchld_handler(int s)
-{
-    pid_t rc;
-    int status;
-
-    debug(LOG_DEBUG, "Handler for SIGCHLD called. Trying to reap a child");
-
-    // Keep reaping children until there are no more to reap
-    do {
-        rc = waitpid(-1, &status, WNOHANG);
-    } while (rc > 0);
-}
-
 /* Thread termination information */
 static const struct {
     pthread_t *tid;
@@ -356,12 +333,6 @@ handle_termination(struct event_base *evbase)
 }
 
 static void
-handle_child(struct event_base *evbase)
-{
-    sigchld_handler(0);
-}
-
-static void
 handle_usr1(struct event_base *evbase) 
 {
     debug(LOG_ERR, "Received SIGUSR1; reload fw.");
@@ -404,7 +375,6 @@ wd_signal_cb(evutil_socket_t fd, short what, void *arg)
         {SIGQUIT, handle_termination},
         {SIGINT,  handle_termination},
         {SIGHUP,  handle_hup},
-        {SIGCHLD, handle_child},
         {SIGUSR1, handle_usr1},
         {SIGPIPE, handle_pipe}
     };
@@ -650,9 +620,7 @@ wd_init(s_config *config)
 
     // Load client snapshot if exists
     if (!is_portal_auth_disabled() && !is_bypass_mode()) {
-        LOCK_CLIENT_LIST();
-        __client_snapshot_load();
-        UNLOCK_CLIENT_LIST();
+        client_snapshot_load();
     } else {
         debug(LOG_INFO, "Portal auth disabled or bypass mode, skip snapshot load");
     }
@@ -1034,7 +1002,12 @@ static void
 main_loop(void)
 {
     s_config *config = config_get_config();
-    
+
+    if (evthread_use_pthreads() != 0) {
+        debug(LOG_ERR, "Failed to initialize libevent pthread locking");
+        exit(EXIT_FAILURE);
+    }
+
     safe_set_cleanup_func(aw_clean_before_exit);
     wd_init(config);
     threads_init(config);

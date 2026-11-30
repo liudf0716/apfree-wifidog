@@ -69,6 +69,87 @@ static int process_already_login_client(struct evhttp_request *req, const char *
 
 
 
+static char *
+copy_local_portal_url(void)
+{
+    char *portal = NULL;
+    LOCK_CONFIG();
+    s_config *cfg = config_get_config();
+    if (cfg && cfg->local_portal)
+        portal = safe_strdup(cfg->local_portal);
+    UNLOCK_CONFIG();
+    return portal;
+}
+
+static int
+escape_redirect_url(const char *url, char **js_out, char **html_out, char **hdr_out)
+{
+    if (!url) url = "";
+    size_t url_len = strlen(url);
+
+    char *js_url = js_out ? malloc(url_len * 4 + 1) : NULL;
+    char *html_url = html_out ? malloc(url_len * 6 + 1) : NULL;
+    char *hdr_url = hdr_out ? malloc(url_len + 1) : NULL;
+    if ((js_out && !js_url) || (html_out && !html_url) || (hdr_out && !hdr_url)) {
+        free(js_url);
+        free(html_url);
+        free(hdr_url);
+        return -1;
+    }
+
+    char *jdst = js_url;
+    char *hdst = html_url;
+    char *rdst = hdr_url;
+
+    for (const char *src = url; *src; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c < 0x20 || c == 0x7f) {
+            continue;
+        }
+        if (rdst) {
+            *rdst++ = (char)c;
+        }
+        switch (c) {
+            case '\'':
+                if (jdst) { *jdst++ = '\\'; *jdst++ = '\''; }
+                if (hdst) { memcpy(hdst, "&#39;", 5); hdst += 5; }
+                break;
+            case '"':
+                if (jdst) { *jdst++ = '\\'; *jdst++ = '"'; }
+                if (hdst) { memcpy(hdst, "&quot;", 6); hdst += 6; }
+                break;
+            case '\\':
+                if (jdst) { *jdst++ = '\\'; *jdst++ = '\\'; }
+                if (hdst) { *hdst++ = '\\'; }
+                break;
+            case '<':
+                if (jdst) { memcpy(jdst, "\\x3c", 4); jdst += 4; }
+                if (hdst) { memcpy(hdst, "&lt;", 4); hdst += 4; }
+                break;
+            case '>':
+                if (jdst) { memcpy(jdst, "\\x3e", 4); jdst += 4; }
+                if (hdst) { memcpy(hdst, "&gt;", 4); hdst += 4; }
+                break;
+            case '&':
+                if (jdst) { *jdst++ = '&'; }
+                if (hdst) { memcpy(hdst, "&amp;", 5); hdst += 5; }
+                break;
+            default:
+                if (jdst) { *jdst++ = (char)c; }
+                if (hdst) { *hdst++ = (char)c; }
+                break;
+        }
+    }
+    if (jdst) *jdst = '\0';
+    if (hdst) *hdst = '\0';
+    if (rdst) *rdst = '\0';
+
+    if (js_out) *js_out = js_url;
+    if (html_out) *html_out = html_url;
+    if (hdr_out) *hdr_out = hdr_url;
+    return 0;
+}
+
 /**
  * @brief reply client to resend its request
  * 
@@ -78,12 +159,11 @@ ev_http_resend(struct evhttp_request *req, const int is_ssl)
 {
     char *orig_url = wd_get_orig_url(req, is_ssl, 0);
     if (!orig_url) {
-        const char *portal = config_get_config()->local_portal;
-        if (!portal) {                     /* nothing to resend to */
+        orig_url = copy_local_portal_url();
+        if (!orig_url) {                     /* nothing to resend to */
             evhttp_send_error(req, HTTP_INTERNAL, "No portal configured");
             return;
         }
-        orig_url = safe_strdup(portal);
     }
 
     ev_http_send_redirect(req, orig_url, "resend its request", 0);
@@ -121,9 +201,14 @@ process_already_login_client(struct evhttp_request *req, const char *mac, const 
             t_gateway_setting *gw = get_gateway_setting_by_addr(remote_host, addr_type);
             client = client_list_add(remote_host, mac, roam_entry.token, gw);
             if (client) {
+                t_client *dup = client_dup(client);
                 client->auth_type = AUTH_TYPE_ROAMING;
-                fw_allow(client, FW_MARK_KNOWN);
+                client->fw_connection_state = FW_MARK_KNOWN;
                 UNLOCK_CLIENT_LIST();
+                if (dup) {
+                    fw_allow(dup, FW_MARK_KNOWN);
+                    client_free_node(dup);
+                }
                 debug(LOG_INFO, "Instant roaming bypass applied for %s (%s)", mac, remote_host);
                 return 1;
             }
@@ -140,19 +225,18 @@ process_already_login_client(struct evhttp_request *req, const char *mac, const 
         remote_host, addr_type);
 
     int action = 0; // 0: no action, 1: IP changed, 2: Adding additional IP
+    char old_ip_to_deny[INET6_ADDRSTRLEN] = {0};
 
     // Handle IPv4
     if (addr_type == 1) {
         if (client->ip && strcmp(client->ip, remote_host) != 0) {
             // IP changed
-            fw_allow_ip_mac(remote_host, mac, FW_MARK_KNOWN);
-            fw_deny_ip_mac(client->ip, mac, FW_MARK_KNOWN);
+            snprintf(old_ip_to_deny, sizeof(old_ip_to_deny), "%s", client->ip);
             free(client->ip);
             client->ip = safe_strdup(remote_host);
             action = 1;
         } else if (!client->ip) {
             // Adding IPv4 to existing IPv6 client
-            fw_allow_ip_mac(remote_host, mac, FW_MARK_KNOWN);
             client->ip = safe_strdup(remote_host);
             action = 2;
         }
@@ -161,19 +245,25 @@ process_already_login_client(struct evhttp_request *req, const char *mac, const 
     else if (addr_type == 2) {
         if (client->ip6 && strcmp(client->ip6, remote_host) != 0) {
             // IP changed
-            fw_allow_ip_mac(remote_host, mac, FW_MARK_KNOWN);
-            fw_deny_ip_mac(client->ip6, mac, FW_MARK_KNOWN);
+            snprintf(old_ip_to_deny, sizeof(old_ip_to_deny), "%s", client->ip6);
             free(client->ip6);
             client->ip6 = safe_strdup(remote_host);
             action = 1;
         } else if (!client->ip6) {
             // Adding IPv6 to existing IPv4 client
-            fw_allow_ip_mac(remote_host, mac, FW_MARK_KNOWN);
             client->ip6 = safe_strdup(remote_host);
             action = 2;
         }
     }
     UNLOCK_CLIENT_LIST();
+
+    // Update firewall rules outside lock
+    if (action != 0) {
+        fw_allow_ip_mac(remote_host, mac, FW_MARK_KNOWN);
+        if (action == 1 && old_ip_to_deny[0]) {
+            fw_deny_ip_mac(old_ip_to_deny, mac, FW_MARK_KNOWN);
+        }
+    }
 
     // Update firewall rules if needed
     if (action == 1) {
@@ -419,16 +509,24 @@ ev_http_reply_client_error(struct evhttp_request *req, enum reply_client_page_ty
         pthread_mutex_unlock(&g_resource_lock);
         break;
     case LOCAL_AUTH:
-    default:
+    default: {
         char redir_url[256] = {0};
         if (!is_valid_ip(ip))
             snprintf(redir_url, sizeof(redir_url), "%s://[%s]:%s/wifidog/local_auth?ip=%s&mac=%s", proto, ip, port, client_ip, client_mac);
         else
             snprintf(redir_url, sizeof(redir_url), "%s://%s:%s/wifidog/local_auth?ip=%s&mac=%s", proto, ip, port, client_ip, client_mac);
         debug(LOG_DEBUG, "local auth redir_url: %s", redir_url);
-        evb = evbuffer_new();
-        evbuffer_add_printf(evb, AW_LOCAL_REDIRECT_MSG, redir_url);
+        char *js_url = NULL;
+        if (escape_redirect_url(redir_url, &js_url, NULL, NULL) == 0 && js_url) {
+            evb = evbuffer_new();
+            if (evb)
+                evbuffer_add_printf(evb, AW_LOCAL_REDIRECT_MSG, js_url);
+            free(js_url);
+        } else {
+            evb = NULL;
+        }
         break;
+    }
     }
 
     if (!evb) {
@@ -735,57 +833,14 @@ ev_http_send_redirect(struct evhttp_request * req, const char *url, const char *
         return;
     }
 
-    // Escape URL for safe embedding in JavaScript string and HTML attribute
-    size_t url_len = strlen(url);
-    char *js_url = malloc(url_len * 4 + 1);
-    char *html_url = malloc(url_len * 6 + 1);
-    if (!js_url || !html_url) {
-        free(js_url);
-        free(html_url);
+    char *js_url = NULL;
+    char *html_url = NULL;
+    char *hdr_url = NULL;
+    if (escape_redirect_url(url, &js_url, &html_url, &hdr_url) != 0) {
         evbuffer_free(evb);
         evhttp_send_error(req, 500, "Internal error");
         return;
     }
-
-    char *jdst = js_url;
-    char *hdst = html_url;
-    for (const char *src = url; *src; src++) {
-        switch (*src) {
-            case '\'':
-                *jdst++ = '\\'; *jdst++ = '\'';
-                memcpy(hdst, "&#39;", 5); hdst += 5;
-                break;
-            case '"':
-                *jdst++ = '\\'; *jdst++ = '"';
-                memcpy(hdst, "&quot;", 6); hdst += 6;
-                break;
-            case '\\':
-                *jdst++ = '\\'; *jdst++ = '\\';
-                *hdst++ = '\\';
-                break;
-            case '<':
-                memcpy(jdst, "\\x3c", 4); jdst += 4;
-                memcpy(hdst, "&lt;", 4); hdst += 4;
-                break;
-            case '>':
-                memcpy(jdst, "\\x3e", 4); jdst += 4;
-                memcpy(hdst, "&gt;", 4); hdst += 4;
-                break;
-            case '&':
-                *jdst++ = '&';
-                memcpy(hdst, "&amp;", 5); hdst += 5;
-                break;
-            case '\r':
-            case '\n':
-                break;
-            default:
-                *jdst++ = *src;
-                *hdst++ = *src;
-                break;
-        }
-    }
-    *jdst = '\0';
-    *hdst = '\0';
 
     evbuffer_add_printf(evb, 
         "<html><head><title>302 Found</title>"
@@ -795,10 +850,11 @@ ev_http_send_redirect(struct evhttp_request * req, const char *url, const char *
         "<body>Please wait, redirecting... If nothing happens, <a href='%s'>click here</a>.</body></html>",
         js_url, html_url);
     
+    evhttp_add_header(evhttp_request_get_output_headers(req), "Location", hdr_url);
     free(js_url);
     free(html_url);
-    
-    evhttp_add_header(evhttp_request_get_output_headers(req), "Location", url);
+    free(hdr_url);
+
     evhttp_add_header(evhttp_request_get_output_headers(req), "Connection", "close");
     evhttp_add_header(evhttp_request_get_output_headers(req), "Cache-Control", "no-cache, no-store, must-revalidate");
     evhttp_add_header(evhttp_request_get_output_headers(req), "Pragma", "no-cache");
@@ -952,24 +1008,26 @@ ev_http_callback_auth(struct evhttp_request *req, void *arg)
     logout = ev_http_find_query(req, "logout");
     LOCK_CLIENT_LIST();
     client = client_list_find_by_mac(mac);
-    char *cip = (client && client->ip) ? safe_strdup(client->ip) : NULL;
-    if (logout && client) {
-        debug(LOG_INFO, "Logout request from %s", cip ? cip : "unknown");
-        UNLOCK_CLIENT_LIST();
-        logout_client(client);
-        evhttp_send_error(req, 200, "OK");
-    } else if (logout) {
-        UNLOCK_CLIENT_LIST();
-        evhttp_send_error(req, 200, "Logout request from unknown client");
-    } else if (client) {
-        UNLOCK_CLIENT_LIST();
-        s_config *config = config_get_config();
-        ev_http_send_user_redirect_page(req, config->local_portal);
+    t_client *client_snap = client ? client_dup(client) : NULL;
+    UNLOCK_CLIENT_LIST();
+
+    if (logout) {
+        if (!client_snap) {
+            evhttp_send_error(req, 200, "Logout request from unknown client");
+        } else {
+            debug(LOG_INFO, "Logout request from %s", client_snap->ip ? client_snap->ip : mac);
+            logout_client(client_snap);
+            client_free_node(client_snap);
+            evhttp_send_error(req, 200, "OK");
+        }
+    } else if (client_snap) {
+        client_free_node(client_snap);
+        char *portal = copy_local_portal_url();
+        ev_http_send_user_redirect_page(req, portal ? portal : "");
+        free(portal);
     } else {
-        UNLOCK_CLIENT_LIST();
         evhttp_send_error(req, 200, "Use portal auth; allow is pushed over MQTT/WebSocket");
     }
-    free(cip);
 
 CLEAN_UP:
     if (mac) free(mac);
@@ -1005,11 +1063,12 @@ ev_http_callback_disconnect(struct evhttp_request *req, void *arg)
 
     LOCK_CLIENT_LIST();
     t_client *client = client_list_find_by_mac(mac);
-    int matched = (client && client->token && strcmp(client->token, token) == 0);
+    t_client *client_snap = (client && client->token && !strcmp(client->token, token)) ? client_dup(client) : NULL;
     UNLOCK_CLIENT_LIST();
 
-    if (matched) {
-        logout_client(client);
+    if (client_snap) {
+        logout_client(client_snap);
+        client_free_node(client_snap);
         evhttp_send_error(req, HTTP_OK, "OK");
     } else {
         debug(LOG_INFO, "Disconnect %s with incorrect token %s", mac, token);
@@ -1049,70 +1108,6 @@ gen_random_token(char *token, size_t len)
     token[len] = '\0';
 }
 
-static int
-escape_redirect_url(const char *url, char **js_out, char **html_out, char **hdr_out)
-{
-    if (!url) url = "";
-    size_t url_len = strlen(url);
-    char *js_url = malloc(url_len * 4 + 1);
-    char *html_url = malloc(url_len * 6 + 1);
-    char *hdr_url = malloc(url_len + 1);
-    if (!js_url || !html_url || !hdr_url) {
-        free(js_url);
-        free(html_url);
-        free(hdr_url);
-        return -1;
-    }
-
-    char *jdst = js_url;
-    char *hdst = html_url;
-    char *rdst = hdr_url;
-    for (const char *src = url; *src; src++) {
-        if (*src != '\r' && *src != '\n')
-            *rdst++ = *src;
-        switch (*src) {
-            case '\'':
-                *jdst++ = '\\'; *jdst++ = '\'';
-                memcpy(hdst, "&#39;", 5); hdst += 5;
-                break;
-            case '"':
-                *jdst++ = '\\'; *jdst++ = '"';
-                memcpy(hdst, "&quot;", 6); hdst += 6;
-                break;
-            case '\\':
-                *jdst++ = '\\'; *jdst++ = '\\';
-                *hdst++ = '\\';
-                break;
-            case '<':
-                memcpy(jdst, "\\x3c", 4); jdst += 4;
-                memcpy(hdst, "&lt;", 4); hdst += 4;
-                break;
-            case '>':
-                memcpy(jdst, "\\x3e", 4); jdst += 4;
-                memcpy(hdst, "&gt;", 4); hdst += 4;
-                break;
-            case '&':
-                *jdst++ = '&';
-                memcpy(hdst, "&amp;", 5); hdst += 5;
-                break;
-            case '\r':
-            case '\n':
-                break;
-            default:
-                *jdst++ = *src;
-                *hdst++ = *src;
-                break;
-        }
-    }
-    *jdst = '\0';
-    *hdst = '\0';
-    *rdst = '\0';
-    if (js_out) *js_out = js_url; else free(js_url);
-    if (html_out) *html_out = html_url; else free(html_url);
-    if (hdr_out) *hdr_out = hdr_url; else free(hdr_url);
-    return 0;
-}
-
 void
 ev_http_send_user_redirect_page(struct evhttp_request *req, const char *redir_url)
 {
@@ -1144,16 +1139,18 @@ ev_http_send_user_redirect_page(struct evhttp_request *req, const char *redir_ur
         return;
     }
 
-    char *js_url = NULL, *html_url = NULL;
-    if (escape_redirect_url(redir_url, &js_url, &html_url, NULL) < 0) {
+    char *js_url = NULL;
+    char *html_url = NULL;
+    if (escape_redirect_url(redir_url, &js_url, &html_url, NULL) != 0) {
         evbuffer_free(evb);
-        evhttp_send_error(req, HTTP_INTERNAL, "Failed to allocate redirect buffer");
+        evhttp_send_error(req, HTTP_INTERNAL, "Failed to prepare redirect URL");
         return;
     }
 
     evbuffer_add_printf(evb, REDIRECT_PAGE_TEMPLATE, js_url, html_url);
     free(js_url);
     free(html_url);
+
     evhttp_add_header(evhttp_request_get_output_headers(req), "Connection", "close");
     evhttp_add_header(evhttp_request_get_output_headers(req), 
                      "Content-Type", "text/html; charset=UTF-8");
@@ -1220,6 +1217,12 @@ ev_http_callback_local_auth(struct evhttp_request *req, void *arg)
         debug(LOG_WARNING, "Local auth ignored claimed IP %s; using peer IP %s", claimed_ip, peer_ip);
     }
 
+    t_client *dup = NULL;
+    int fw_op = 0; /* 0: already logged in, 1: allow new, 2: add missing ip, 3: replace single family ip */
+    int old_fw_state = FW_MARK_KNOWN;
+    char old_ip_to_deny[INET6_ADDRSTRLEN] = {0};
+    int has_both_ips = 0;
+
     LOCK_CLIENT_LIST();
     client = client_list_find_by_mac(arp_mac);
     if (!client) {
@@ -1233,21 +1236,26 @@ ev_http_callback_local_auth(struct evhttp_request *req, void *arg)
             goto END;
         }
         client->auth_type = AUTH_TYPE_LOCAL_PASS;
-        fw_allow(client, FW_MARK_KNOWN);
+        dup = client_dup(client);
+        client->fw_connection_state = FW_MARK_KNOWN;
+        fw_op = 1;
         debug(LOG_INFO, "Local pass %s %s", arp_mac, peer_ip);
     } else if ((addr_type == 1 && client->ip && strcmp(client->ip, peer_ip) != 0) ||
                (addr_type == 2 && client->ip6 && strcmp(client->ip6, peer_ip) != 0)) {
         debug(LOG_INFO, "Local pass %s with different IP %s", arp_mac, peer_ip);
-        fw_deny(client);
+        old_fw_state = client->fw_connection_state;
         client->auth_type = AUTH_TYPE_LOCAL_PASS;
         if (addr_type == 1) {
-            if (client->ip) free(client->ip);
+            snprintf(old_ip_to_deny, sizeof(old_ip_to_deny), "%s", client->ip);
+            free(client->ip);
             client->ip = safe_strdup(peer_ip);
         } else {
-            if (client->ip6) free(client->ip6);
+            snprintf(old_ip_to_deny, sizeof(old_ip_to_deny), "%s", client->ip6);
+            free(client->ip6);
             client->ip6 = safe_strdup(peer_ip);
         }
-        fw_allow(client, FW_MARK_KNOWN);
+        client->fw_connection_state = FW_MARK_KNOWN;
+        fw_op = 3;
     } else if ((addr_type == 1 && !client->ip) || (addr_type == 2 && !client->ip6)) {
         debug(LOG_INFO, "Local pass %s adding missing IP type %d", arp_mac, addr_type);
         client->auth_type = AUTH_TYPE_LOCAL_PASS;
@@ -1256,27 +1264,44 @@ ev_http_callback_local_auth(struct evhttp_request *req, void *arg)
         } else {
             client->ip6 = safe_strdup(peer_ip);
         }
-        fw_allow_ip_mac(peer_ip, arp_mac, FW_MARK_KNOWN);
+        fw_op = 2;
     } else {
         debug(LOG_INFO, "Local pass %s %s already login", arp_mac, peer_ip);
         client->auth_type = AUTH_TYPE_LOCAL_PASS;
-        UNLOCK_CLIENT_LIST();
-        ev_http_send_user_redirect_page(req, config->local_portal);
-        goto END;
+        fw_op = 0;
     }
-    char *cip = client->ip ? safe_strdup(client->ip) : NULL;
-    char *cip6 = client->ip6 ? safe_strdup(client->ip6) : NULL;
+    has_both_ips = (client->ip && client->ip6);
     UNLOCK_CLIENT_LIST();
 
-    if (cip && cip6) {
-        debug(LOG_INFO, "Local pass %s %s %s", arp_mac, cip, cip6);
-        ev_http_send_redirect(req, config->local_portal, "Redirect to internet", 0);
+    if (fw_op == 0) {
+        char *portal = copy_local_portal_url();
+        ev_http_send_user_redirect_page(req, portal ? portal : "");
+        free(portal);
+        goto END;
+    }
+
+    if (fw_op == 1 && dup) {
+        fw_allow(dup, FW_MARK_KNOWN);
+        client_free_node(dup);
+        dup = NULL;
+    } else if (fw_op == 2) {
+        fw_allow_ip_mac(peer_ip, arp_mac, FW_MARK_KNOWN);
+    } else if (fw_op == 3) {
+        fw_allow_ip_mac(peer_ip, arp_mac, FW_MARK_KNOWN);
+        if (old_ip_to_deny[0]) {
+            fw_deny_ip_mac(old_ip_to_deny, arp_mac, old_fw_state);
+        }
+    }
+
+    char *portal = copy_local_portal_url();
+    if (has_both_ips) {
+        debug(LOG_INFO, "Local pass %s both v4/v6 active (%s)", arp_mac, peer_ip);
+        ev_http_send_redirect(req, portal ? portal : "", "Redirect to internet", 0);
     } else {
         debug(LOG_INFO, "Local pass %s %s", arp_mac, peer_ip);
-        ev_http_send_redirect(req, config->local_portal, "Redirect to internet", 1000);
+        ev_http_send_redirect(req, portal ? portal : "", "Redirect to internet", 1000);
     }
-    free(cip);
-    free(cip6);
+    free(portal);
 
 END:
     if (claimed_mac) free((void *)claimed_mac);
@@ -1458,18 +1483,26 @@ ev_http_send_js_redirect(struct evhttp_request *req, const char *redir_url)
         evhttp_send_error(req, HTTP_INTERNAL, "Failed to evbuffer_new");
         return;
     }
-	
-    char *js_url = NULL, *hdr_url = NULL;
-    if (escape_redirect_url(redir_url, &js_url, NULL, &hdr_url) < 0) {
+
+    char *js_url = NULL;
+    char *hdr_url = NULL;
+    if (escape_redirect_url(redir_url, &js_url, NULL, &hdr_url) != 0) {
         evbuffer_free(evb);
-        evhttp_send_error(req, HTTP_INTERNAL, "Failed to allocate redirect buffer");
+        evhttp_send_error(req, HTTP_INTERNAL, "Failed to prepare redirect URL");
         return;
     }
-
+	
     pthread_mutex_lock(&g_resource_lock);
-    evbuffer_add(evb, wifidog_redir_html->front, wifidog_redir_html->front_len);
-    evbuffer_add_printf(evb, WIFIDOG_REDIR_HTML_CONTENT, js_url);
-    evbuffer_add(evb, wifidog_redir_html->rear, wifidog_redir_html->rear_len);
+    if (wifidog_redir_html && wifidog_redir_html->front && wifidog_redir_html->rear) {
+        evbuffer_add(evb, wifidog_redir_html->front, wifidog_redir_html->front_len);
+        evbuffer_add_printf(evb, WIFIDOG_REDIR_HTML_CONTENT, js_url);
+        evbuffer_add(evb, wifidog_redir_html->rear, wifidog_redir_html->rear_len);
+    } else {
+        evbuffer_add(evb, "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><script>",
+                     strlen("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><script>"));
+        evbuffer_add_printf(evb, WIFIDOG_REDIR_HTML_CONTENT, js_url);
+        evbuffer_add(evb, "</script></body></html>", strlen("</script></body></html>"));
+    }
     pthread_mutex_unlock(&g_resource_lock);
 
     evhttp_add_header(evhttp_request_get_output_headers(req),

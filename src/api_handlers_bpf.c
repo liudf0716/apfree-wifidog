@@ -467,14 +467,14 @@ static bool aw_bpf_get_global_qos_config(uint64_t *downrate, uint64_t *uprate)
         const char *qos_up = uci_lookup_option_string(ctx, s, "qos_up");
 
         if (qos_down) {
-            long val = strtol(qos_down, NULL, 10);
-            if (val >= 0 && val <= (UINT32_MAX / (1024 * 1024)))
-                *downrate = (uint32_t)(val * 1024 * 1024);
+            long long val = strtoll(qos_down, NULL, 10);
+            if (val >= 0 && val <= 10000)
+                *downrate = (uint64_t)val * 1024ULL * 1024ULL;
         }
         if (qos_up) {
-            long val = strtol(qos_up, NULL, 10);
-            if (val >= 0 && val <= (UINT32_MAX / (1024 * 1024)))
-                *uprate = (uint32_t)(val * 1024 * 1024);
+            long long val = strtoll(qos_up, NULL, 10);
+            if (val >= 0 && val <= 10000)
+                *uprate = (uint64_t)val * 1024ULL * 1024ULL;
         }
 
         found = true;
@@ -781,17 +781,23 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
         json_object *j_uprate_exist = json_object_object_get(j_req, "uprate");
         
         if (j_downrate_exist && j_uprate_exist) {
-            long long dl = json_object_get_int64(j_downrate_exist);
-            long long ul = json_object_get_int64(j_uprate_exist);
-            if (is_valid_bitrate_long(dl) && is_valid_bitrate_long(ul)) {
-                uint64_t new_downrate = (uint64_t)dl;
-                uint64_t new_uprate = (uint64_t)ul;
-                if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, new_downrate, new_uprate, false) < 0) {
-                    debug(LOG_WARNING, "Failed to update rate limits for existing entry");
-                } else {
-                    debug(LOG_DEBUG, "Updated existing entry rate limits: downrate=%llu, uprate=%llu",
-                          (unsigned long long)new_downrate, (unsigned long long)new_uprate);
-                }
+            long long new_down_ll = json_object_get_int64(j_downrate_exist);
+            long long new_up_ll = json_object_get_int64(j_uprate_exist);
+            if (!is_valid_bitrate_long(new_down_ll) || !is_valid_bitrate_long(new_up_ll)) {
+                close(map_fd);
+                api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
+                send_json_response(transport, j_response);
+                json_object_put(j_response);
+                return;
+            }
+            uint64_t new_downrate = (uint64_t)new_down_ll;
+            uint64_t new_uprate = (uint64_t)new_up_ll;
+            
+            if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, new_downrate, new_uprate, false) < 0) {
+                debug(LOG_WARNING, "Failed to update rate limits for existing entry");
+            } else {
+                debug(LOG_DEBUG, "Updated existing entry rate limits: downrate=%llu, uprate=%llu",
+                      (unsigned long long)new_downrate, (unsigned long long)new_uprate);
             }
         }
         
@@ -815,17 +821,17 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
     json_object *j_uprate = json_object_object_get(j_req, "uprate");
     
     if (j_downrate && j_uprate) {
-        long long dl = json_object_get_int64(j_downrate);
-        long long ul = json_object_get_int64(j_uprate);
-        if (!is_valid_bitrate_long(dl) || !is_valid_bitrate_long(ul)) {
+        long long down_ll = json_object_get_int64(j_downrate);
+        long long up_ll = json_object_get_int64(j_uprate);
+        if (!is_valid_bitrate_long(down_ll) || !is_valid_bitrate_long(up_ll)) {
             close(map_fd);
             api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
             send_json_response(transport, j_response);
             json_object_put(j_response);
             return;
         }
-        downrate = (uint64_t)dl;
-        uprate = (uint64_t)ul;
+        downrate = (uint64_t)down_ll;
+        uprate = (uint64_t)up_ll;
         debug(LOG_DEBUG, "Using request rate limits: downrate=%llu, uprate=%llu",
               (unsigned long long)downrate, (unsigned long long)uprate);
     } else {

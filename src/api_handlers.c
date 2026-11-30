@@ -126,10 +126,12 @@ api_dispatch_request(const char *op_name, json_object *json_req, api_transport_c
     for (const api_route_entry_t *route = routes; route->name != NULL; route++) {
 		if (strcmp(op_name, route->name) == 0) {
 			if (route->acl == API_ACL_PRIVILEGED) {
-				const s_config *cfg = config_get_config();
 				int priv_enabled = 0;
 				LOCK_CONFIG();
-				priv_enabled = (cfg && cfg->enable_privileged_ops);
+				const s_config *cfg = config_get_config();
+				if (cfg) {
+					priv_enabled = cfg->enable_privileged_ops ? 1 : 0;
+				}
 				UNLOCK_CONFIG();
 				if (!priv_enabled) {
 					debug(LOG_WARNING, "Privileged op '%s' rejected (EnablePrivilegedOps is off)", op_name);
@@ -432,34 +434,92 @@ json_object *api_generate_req_id(void)
 int run_command_capture(const char *cmd, char **out_str, int *exit_status)
 {
     if (!cmd) return -1;
-    FILE *fp = popen(cmd, "r");
-    if (!fp) {
-        debug(LOG_ERR, "run_command_capture: popen failed for '%s'", cmd);
+
+    int pipefd[2];
+    if (pipe(pipefd) < 0) {
+        debug(LOG_ERR, "run_command_capture: pipe failed for '%s': %s", cmd, strerror(errno));
         return -1;
     }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        debug(LOG_ERR, "run_command_capture: fork failed for '%s': %s", cmd, strerror(errno));
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+
+    if (pid == 0) {
+        const char *argv[] = {"sh", "-c", cmd, NULL};
+        close(pipefd[0]);
+        if (pipefd[1] != STDOUT_FILENO) {
+            if (dup2(pipefd[1], STDOUT_FILENO) < 0) {
+                _exit(127);
+            }
+            close(pipefd[1]);
+        }
+        execvp("/bin/sh", (char *const *)argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
 
     char *buf = NULL;
     size_t buf_len = 0;
     char tmp[512];
-    while (fgets(tmp, sizeof(tmp), fp)) {
-        size_t tlen = strlen(tmp);
-        char *newb = realloc(buf, buf_len + tlen + 1);
+    int read_failed = 0;
+
+    for (;;) {
+        ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+        if (n == 0) {
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            read_failed = 1;
+            break;
+        }
+        char *newb = realloc(buf, buf_len + (size_t)n + 1);
         if (!newb) {
             free(buf);
-            pclose(fp);
+            buf = NULL;
+            read_failed = 1;
             debug(LOG_ERR, "run_command_capture: memory allocation failed");
-            return -1;
+            break;
         }
         buf = newb;
-        memcpy(buf + buf_len, tmp, tlen);
-        buf_len += tlen;
+        memcpy(buf + buf_len, tmp, (size_t)n);
+        buf_len += (size_t)n;
         buf[buf_len] = '\0';
     }
+    close(pipefd[0]);
 
-    int rc = pclose(fp);
+    int status = 0;
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, &status, 0);
+    } while (wrc < 0 && errno == EINTR);
 
-    if (rc > 0 && WIFEXITED(rc)) {
-        rc = WEXITSTATUS(rc);
+    if (read_failed) {
+        free(buf);
+        return -1;
+    }
+
+    if (wrc < 0) {
+        free(buf);
+        debug(LOG_ERR, "run_command_capture: waitpid failed for '%s': %s", cmd, strerror(errno));
+        return -1;
+    }
+
+    int rc;
+    if (WIFEXITED(status)) {
+        rc = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        rc = 128 + WTERMSIG(status);
+    } else {
+        rc = -1;
     }
 
     if (exit_status) *exit_status = rc;
@@ -468,6 +528,9 @@ int run_command_capture(const char *cmd, char **out_str, int *exit_status)
             *out_str = buf;
         } else {
             *out_str = strdup("");
+            if (!*out_str) {
+                return -1;
+            }
         }
     } else {
         free(buf);

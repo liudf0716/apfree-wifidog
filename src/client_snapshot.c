@@ -189,10 +189,7 @@ int client_snapshot_save(void)
 
 int client_snapshot_load(void)
 {
-    LOCK_CLIENT_LIST();
-    int ret = __client_snapshot_load();
-    UNLOCK_CLIENT_LIST();
-    return ret;
+    return __client_snapshot_load();
 }
 
 int __client_snapshot_load(void)
@@ -210,14 +207,20 @@ int __client_snapshot_load(void)
         return 0;
     }
 
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
     long size = ftell(fp);
-    if (size < 0 || size > 16 * 1024 * 1024) {
+    if (size < 0 || size > 16 * 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
         debug(LOG_ERR, "Invalid snapshot file size: %ld", size);
         fclose(fp);
         return -1;
     }
-    fseek(fp, 0, SEEK_SET);
+    if (size == 0) {
+        fclose(fp);
+        return 0;
+    }
 
     char *buffer = malloc((size_t)size + 1);
     if (!buffer) {
@@ -241,37 +244,59 @@ int __client_snapshot_load(void)
         return -1;
     }
 
-    // Load trusted MACs first
+    // Load trusted MACs first (never hold LOCK_CLIENT_LIST around LOCK_CONFIG or fw commands)
     json_object *trusted_array;
-    if (json_object_object_get_ex(root, "trustedmaclist", &trusted_array)) {
+    if (json_object_object_get_ex(root, "trustedmaclist", &trusted_array) &&
+        json_object_is_type(trusted_array, json_type_array)) {
         int len = json_object_array_length(trusted_array);
         for (int i = 0; i < len; i++) {
             json_object *t_obj = json_object_array_get_idx(trusted_array, i);
-            const char *mac = json_object_get_string(json_object_object_get(t_obj, "mac"));
-            uint32_t remaining_time = json_object_get_int64(json_object_object_get(t_obj, "remaining_time"));
-            const char *serial = json_object_get_string(json_object_object_get(t_obj, "serial"));
-            time_t first_time = json_object_get_int64(json_object_object_get(t_obj, "first_time"));
+            if (!t_obj || !json_object_is_type(t_obj, json_type_object)) continue;
+            json_object *mac_obj = NULL, *rem_obj = NULL, *serial_obj = NULL, *first_obj = NULL;
+            json_object_object_get_ex(t_obj, "mac", &mac_obj);
+            const char *mac = mac_obj ? json_object_get_string(mac_obj) : NULL;
+            if (!mac || !is_valid_mac(mac)) continue;
+            uint32_t remaining_time = json_object_object_get_ex(t_obj, "remaining_time", &rem_obj)
+                ? (uint32_t)json_object_get_int64(rem_obj) : 0;
+            const char *serial = json_object_object_get_ex(t_obj, "serial", &serial_obj)
+                ? json_object_get_string(serial_obj) : NULL;
+            time_t first_time = json_object_object_get_ex(t_obj, "first_time", &first_obj)
+                ? (time_t)json_object_get_int64(first_obj) : 0;
             
             // Add to config and firewall
             debug(LOG_INFO, "Restoring trusted MAC: %s", mac);
-            add_mac_from_list(mac, remaining_time, safe_strdup(serial), TRUSTED_MAC, first_time);
-            fw_add_trusted_mac(mac, remaining_time);
+            add_mac_from_list(mac, remaining_time, (char *)serial, TRUSTED_MAC, first_time);
+            fw_add_trusted_mac(mac, (int)remaining_time);
         }
     }
 
     // Load online clients
     json_object *clients_array;
-    if (json_object_object_get_ex(root, "online_clients", &clients_array)) {
+    if (json_object_object_get_ex(root, "online_clients", &clients_array) &&
+        json_object_is_type(clients_array, json_type_array)) {
         int len = json_object_array_length(clients_array);
         for (int i = 0; i < len; i++) {
             json_object *c_obj = json_object_array_get_idx(clients_array, i);
-            const char *mac = json_object_get_string(json_object_object_get(c_obj, "mac"));
-            const char *ip = json_object_get_string(json_object_object_get(c_obj, "ip"));
-            const char *ip6 = json_object_get_string(json_object_object_get(c_obj, "ip6"));
-            const char *token = json_object_get_string(json_object_object_get(c_obj, "token"));
+            if (!c_obj || !json_object_is_type(c_obj, json_type_object)) continue;
+            json_object *mac_obj = NULL, *ip_obj = NULL, *ip6_obj = NULL, *token_obj = NULL;
+            json_object *fw_state_obj = NULL, *first_login_obj = NULL;
+            json_object_object_get_ex(c_obj, "mac", &mac_obj);
+            json_object_object_get_ex(c_obj, "ip", &ip_obj);
+            json_object_object_get_ex(c_obj, "ip6", &ip6_obj);
+            json_object_object_get_ex(c_obj, "token", &token_obj);
+            json_object_object_get_ex(c_obj, "fw_connection_state", &fw_state_obj);
+            json_object_object_get_ex(c_obj, "first_login", &first_login_obj);
+
+            const char *mac = mac_obj ? json_object_get_string(mac_obj) : NULL;
+            const char *ip = ip_obj ? json_object_get_string(ip_obj) : NULL;
+            const char *ip6 = ip6_obj ? json_object_get_string(ip6_obj) : NULL;
+            const char *token = token_obj ? json_object_get_string(token_obj) : NULL;
             const char *gw_id = NULL;
             const char *gw_channel = NULL;
-            int fw_state = json_object_get_int(json_object_object_get(c_obj, "fw_connection_state"));
+            int fw_state = fw_state_obj ? json_object_get_int(fw_state_obj) : FW_MARK_NONE;
+            int has_v4 = (ip && is_valid_ip(ip));
+            int has_v6 = (ip6 && is_valid_ip6(ip6));
+            if (!mac || !is_valid_mac(mac) || (!has_v4 && !has_v6)) continue;
             const char *auth_type_str = NULL;
             json_object *auth_type_obj = NULL;
             json_object *gw_id_obj = NULL;
@@ -311,18 +336,19 @@ int __client_snapshot_load(void)
                 continue;
             }
 
-            debug(LOG_INFO, "Restoring online client: %s (%s)", mac, ip);
-            
+            debug(LOG_INFO, "Restoring online client: %s (%s)", mac, ip ? ip : "N/A");
+
+            LOCK_CLIENT_LIST();
             t_client *client = client_list_find_by_mac(mac);
             if (!client) {
                 client = client_get_new();
                 if (client) {
                     client->mac = safe_strdup(mac);
-                    client->ip = safe_strdup(ip);
-                    client->ip6 = safe_strdup(ip6);
-                    client->token = safe_strdup(token);
+                    client->ip = has_v4 ? safe_strdup(ip) : NULL;
+                    client->ip6 = has_v6 ? safe_strdup(ip6) : NULL;
+                    client->token = safe_strdup(token ? token : "");
                     client->gw_setting = gw_setting;
-                    client->first_login = json_object_get_int64(json_object_object_get(c_obj, "first_login"));
+                    client->first_login = first_login_obj ? json_object_get_int64(first_login_obj) : 0;
                     client->auth_type = auth_type_from_string(auth_type_str);
                     
                     client->counters.incoming_bytes = json_object_get_int64(json_object_object_get(c_obj, "incoming_bytes"));
@@ -351,10 +377,14 @@ int __client_snapshot_load(void)
             } else {
                 client->gw_setting = gw_setting;
             }
+            UNLOCK_CLIENT_LIST();
 
-            // Apply firewall rule
+            // Apply firewall rule outside locks
             if (fw_state == FW_MARK_KNOWN) {
-                fw_allow_ip_mac(ip, mac, fw_state);
+                if (has_v4)
+                    fw_allow_ip_mac(ip, mac, fw_state);
+                if (has_v6)
+                    fw_allow_ip_mac(ip6, mac, fw_state);
             }
         }
     }
@@ -476,7 +506,7 @@ bool client_snapshot_add_trusted_mac(const char *mac, uint32_t remaining_time, c
 		return false;
 	}
 	
-    add_mac_from_list(mac, remaining_time, safe_strdup(serial), TRUSTED_MAC, 0); // Note: add_mac_from_list handles list management and locking
+    add_mac_from_list(mac, remaining_time, (char *)serial, TRUSTED_MAC, 0); // Note: add_mac_from_list handles strdup, list management, and locking
 
     fw_update_trusted_mac(mac, remaining_time);
     client_snapshot_save();

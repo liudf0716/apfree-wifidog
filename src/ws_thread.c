@@ -37,6 +37,7 @@ static struct {
 	struct evdns_base *dnsbase;   /* DNS resolver base */
 	struct event *heartbeat_ev;   /* Heartbeat timer event */
 	struct event *control_ev;     /* Internal control timer event */
+	struct event *tx_ev;          /* Outbound message queue wakeup event */
 	bool upgraded;                /* WebSocket upgrade completed flag */
 	struct bufferevent *current_bev; /* Current active bufferevent */
 } ws_state = {
@@ -44,11 +45,29 @@ static struct {
 	.dnsbase = NULL, 
 	.heartbeat_ev = NULL,
 	.control_ev = NULL,
+	.tx_ev = NULL,
 	.upgraded = false,
 	.current_bev = NULL
 };
 
+typedef struct ws_out_msg_s {
+	char *payload;
+	size_t len;
+	struct ws_out_msg_s *next;
+} ws_out_msg_t;
+
+#define WS_MAX_FRAME_PAYLOAD (1024U * 1024U)
+#define WS_MAX_TX_QUEUE 1024U
+
+static pthread_mutex_t ws_out_lock = PTHREAD_MUTEX_INITIALIZER;
+static ws_out_msg_t *ws_out_head = NULL;
+static ws_out_msg_t *ws_out_tail = NULL;
+static size_t ws_out_queued = 0;
+static _Atomic int ws_is_upgraded = 0;
 static _Atomic int ws_reconnect_requested = 0;
+
+static void ws_tx_drain_cb(evutil_socket_t fd, short events, void *arg);
+static void ws_clear_tx_queue(void);
 
 /**
  * SSL/TLS connection state
@@ -82,8 +101,18 @@ start_ws_control_timer(void)
 	}
 
 	if (ws_state.control_ev) {
-		event_free(ws_state.control_ev);
+		pthread_mutex_lock(&ws_out_lock);
+		struct event *old_cev = ws_state.control_ev;
 		ws_state.control_ev = NULL;
+		pthread_mutex_unlock(&ws_out_lock);
+		event_free(old_cev);
+	}
+	if (ws_state.tx_ev) {
+		pthread_mutex_lock(&ws_out_lock);
+		struct event *old_tev = ws_state.tx_ev;
+		ws_state.tx_ev = NULL;
+		pthread_mutex_unlock(&ws_out_lock);
+		event_free(old_tev);
 	}
 
 	struct timeval tv = {
@@ -91,9 +120,14 @@ start_ws_control_timer(void)
 		.tv_usec = 0
 	};
 
-	ws_state.control_ev = event_new(ws_state.base, -1, EV_PERSIST, ws_control_cb, NULL);
-	if (ws_state.control_ev) {
-		event_add(ws_state.control_ev, &tv);
+	struct event *cev = event_new(ws_state.base, -1, EV_PERSIST, ws_control_cb, NULL);
+	struct event *tev = event_new(ws_state.base, -1, 0, ws_tx_drain_cb, NULL);
+	pthread_mutex_lock(&ws_out_lock);
+	ws_state.control_ev = cev;
+	ws_state.tx_ev = tev;
+	pthread_mutex_unlock(&ws_out_lock);
+	if (cev) {
+		event_add(cev, &tv);
 	}
 }
 
@@ -394,6 +428,7 @@ process_ws_msg(struct bufferevent *bev, const char *msg)
 			send_ws_error_response(transport, 400, "Missing or invalid req_id", NULL);
 			destroy_transport_context(transport);
 		}
+		json_object_put(jobj);
 		return;
 	}
 	
@@ -527,38 +562,64 @@ ws_send(struct evbuffer *buf, const char *msg, const size_t len, enum WebSocketF
  * @param data Pointer to the raw frame data buffer.
  * @param data_len Length of the data in the buffer.
  */
-static void 
+/* Return consumed frame bytes (>0), 0 if incomplete, or -1 on fatal protocol error */
+static ssize_t
 ws_receive(struct bufferevent *bev, unsigned char *data, const size_t data_len)
 {
-	if (data_len < 2) {
-		return;
+	if (!data || data_len < 2) {
+		return 0;
 	}
 
 	// Parse frame header
 	const uint8_t opcode = data[0] & 0x0F;
+	const bool is_control = (opcode & 0x08) != 0;
 	const bool masked = !!(data[1] & 0x80);
 	uint64_t payload_len = data[1] & 0x7F;
+
+	// RFC 6455 section 5.5: all control frames MUST have payload length <= 125
+	if (is_control && payload_len > 125) {
+		debug(LOG_ERR, "Control frame (opcode 0x%x) exceeds 125 bytes", opcode);
+		struct evbuffer *out = bufferevent_get_output(bev);
+		uint16_t close_code = htons(1002);
+		ws_send(out, (const char *)&close_code, 2, CLOSING_FRAME);
+		ws_request_reconnect();
+		return -1;
+	}
 
 	// Calculate total header length
 	size_t header_len = 2 + (masked ? 4 : 0);
 
-	// Handle extended payload lengths
+	// Handle extended payload lengths safely without unaligned reads
 	if (payload_len == 126) {
 		header_len += 2;
-		if (header_len > data_len) return;
-		payload_len = ntohs(*(uint16_t*)(data + 2));
+		if (data_len < header_len) return 0;
+		uint16_t len16 = 0;
+		memcpy(&len16, data + 2, sizeof(len16));
+		payload_len = ntohs(len16);
 	} else if (payload_len == 127) {
 		header_len += 8;
-		if (header_len > data_len) return;
-		payload_len = ntohll(*(uint64_t*)(data + 2));
+		if (data_len < header_len) return 0;
+		uint64_t len64 = 0;
+		memcpy(&len64, data + 2, sizeof(len64));
+		payload_len = ntohll(len64);
+		if (payload_len & (1ULL << 63)) {
+			debug(LOG_ERR, "Invalid 64-bit WebSocket payload length with MSB set");
+			ws_request_reconnect();
+			return -1;
+		}
 	}
 
-	// Validate total message length without 64-bit wraparound
-	if (header_len > data_len || payload_len > (uint64_t)(data_len - header_len)) {
-		return;
+	// Overflow-safe frame size check
+	if (payload_len > WS_MAX_FRAME_PAYLOAD) {
+		debug(LOG_ERR, "WebSocket payload too large: %llu bytes", (unsigned long long)payload_len);
+		struct evbuffer *out = bufferevent_get_output(bev);
+		uint16_t close_code = htons(1009); /* Message too big */
+		ws_send(out, (const char *)&close_code, 2, CLOSING_FRAME);
+		ws_request_reconnect();
+		return -1;
 	}
-	if ((opcode & 0x08) && payload_len > 125) {
-		return;
+	if (payload_len > (uint64_t)(data_len - header_len)) {
+		return 0;
 	}
 
 	// Unmask payload if needed
@@ -573,14 +634,6 @@ ws_receive(struct bufferevent *bev, unsigned char *data, const size_t data_len)
 	switch (opcode) {
 	case TEXT_FRAME: {
 		const char *msg = (const char *)(data + header_len);
-		
-		// Validate payload length to prevent integer overflow and excessive allocation
-		if (payload_len > SIZE_MAX - 1 || payload_len > 1024 * 1024) {  // 1MB limit
-			debug(LOG_ERR, "WebSocket payload too large: %llu bytes", (unsigned long long)payload_len);
-			break;
-		}
-		
-		// Ensure null termination for safety, though payload_len should be accurate
 		char *safe_msg = calloc(1, (size_t)payload_len + 1);
 		if (safe_msg) {
 			memcpy(safe_msg, msg, (size_t)payload_len);
@@ -593,92 +646,62 @@ ws_receive(struct bufferevent *bev, unsigned char *data, const size_t data_len)
 		break;
 	}
 	case BINARY_FRAME:
-		// Handle binary data frames
 		debug(LOG_DEBUG, "Received binary frame with %llu bytes", (unsigned long long)payload_len);
-		// Binary frames are not currently supported in this implementation
 		debug(LOG_WARNING, "Binary frames not supported, ignoring");
 		break;
-		
+
 	case PING_FRAME: {
-		// Respond to ping with pong frame containing same payload
 		debug(LOG_DEBUG, "Received ping frame, sending pong response");
 		struct evbuffer *out = bufferevent_get_output(bev);
-		
-		// Validate ping payload length to prevent excessive allocation
-		if (payload_len > 125) {  // RFC 6455: control frames must not exceed 125 bytes
-			debug(LOG_ERR, "Ping frame payload too large: %llu bytes (max 125)", (unsigned long long)payload_len);
-			ws_send(out, "", 0, PONG_FRAME);
-			break;
-		}
-		
 		if (payload_len > 0) {
-			// Echo back the ping payload in pong response
-			char *ping_data = malloc((size_t)payload_len);
-			if (ping_data) {
-				memcpy(ping_data, data + header_len, (size_t)payload_len);
-				ws_send(out, ping_data, (size_t)payload_len, PONG_FRAME);
-				free(ping_data);
-			} else {
-				debug(LOG_ERR, "Failed to allocate memory for ping data");
-				ws_send(out, "", 0, PONG_FRAME);
-			}
+			ws_send(out, (const char *)(data + header_len), (size_t)payload_len, PONG_FRAME);
 		} else {
 			ws_send(out, "", 0, PONG_FRAME);
 		}
 		break;
 	}
 	case PONG_FRAME:
-		// Handle pong response (usually in response to our ping)
 		debug(LOG_DEBUG, "Received pong frame with %llu bytes", (unsigned long long)payload_len);
-		// Pong frames are typically used for keep-alive, no action needed
 		break;
-		
+
 	case CLOSING_FRAME: {
-		// Handle connection close frame
 		debug(LOG_DEBUG, "Received close frame, initiating connection closure");
-		
-		// Extract close code and reason if present
-		uint16_t close_code = 1000; // Normal closure
+		uint16_t close_code = 1000;
 		const char *close_reason = "";
-		
 		if (payload_len >= 2) {
-			close_code = ntohs(*(uint16_t*)(data + header_len));
+			uint16_t raw_code = 0;
+			memcpy(&raw_code, data + header_len, sizeof(raw_code));
+			close_code = ntohs(raw_code);
 			if (payload_len > 2) {
-				close_reason = (const char*)(data + header_len + 2);
+				close_reason = (const char *)(data + header_len + 2);
 			}
 		}
-		
-		debug(LOG_DEBUG, "Close code: %u, reason: %.100s", close_code, close_reason);
-		
-		// Send close frame acknowledgment
+		debug(LOG_DEBUG, "Close code: %u, reason: %.*s",
+		      close_code, payload_len > 2 ? (int)(payload_len - 2) : 0, close_reason);
+
 		struct evbuffer *out = bufferevent_get_output(bev);
-		uint16_t close_response = htons(1000); // Normal closure
-		ws_send(out, (const char*)&close_response, 2, CLOSING_FRAME);
-		
-		// Clean up connection and schedule reconnect
-		// This handles the case where the server restarts and sends a close frame
-		cleanup_ws_connection();
+		uint16_t close_response = htons(1000);
+		ws_send(out, (const char *)&close_response, 2, CLOSING_FRAME);
+
 		debug(LOG_INFO, "Server closed WebSocket connection (code: %u), scheduling reconnect", close_code);
-		schedule_reconnect(3);
-		break;
+		ws_request_reconnect();
+		return -1;
 	}
 	case 0x0:
-		// Continuation frame - handle fragmented messages
 		debug(LOG_DEBUG, "Received continuation frame with %llu bytes", (unsigned long long)payload_len);
-		// For now, continuation frames are not fully supported
 		debug(LOG_WARNING, "Continuation frames not fully supported, ignoring");
 		break;
-		
-	default:
-		// Handle unknown/unsupported opcodes
+
+	default: {
 		debug(LOG_ERR, "Unsupported WebSocket opcode: 0x%x", opcode);
-		
-		// Send close frame with unsupported data error code
 		struct evbuffer *out = bufferevent_get_output(bev);
-		uint16_t close_code = htons(1003); // Unsupported data
-		ws_send(out, (const char*)&close_code, 2, CLOSING_FRAME);
+		uint16_t close_code = htons(1003);
+		ws_send(out, (const char *)&close_code, 2, CLOSING_FRAME);
 		break;
 	}
+	}
+
+	return (ssize_t)(header_len + (size_t)payload_len);
 }
 
 /**
@@ -785,21 +808,87 @@ ws_heartbeat_cb(evutil_socket_t fd, short event, void *arg)
 	}
 }
 
-static pthread_mutex_t ws_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static void
+ws_clear_tx_queue(void)
+{
+	pthread_mutex_lock(&ws_out_lock);
+	ws_out_msg_t *head = ws_out_head;
+	ws_out_head = NULL;
+	ws_out_tail = NULL;
+	ws_out_queued = 0;
+	pthread_mutex_unlock(&ws_out_lock);
+
+	while (head) {
+		ws_out_msg_t *next = head->next;
+		free(head->payload);
+		free(head);
+		head = next;
+	}
+}
+
+static void
+ws_tx_drain_cb(evutil_socket_t fd, short events, void *arg)
+{
+	(void)fd;
+	(void)events;
+	(void)arg;
+
+	pthread_mutex_lock(&ws_out_lock);
+	ws_out_msg_t *head = ws_out_head;
+	ws_out_head = NULL;
+	ws_out_tail = NULL;
+	ws_out_queued = 0;
+	pthread_mutex_unlock(&ws_out_lock);
+
+	while (head) {
+		ws_out_msg_t *next = head->next;
+		if (ws_state.upgraded && ws_state.current_bev) {
+			ws_send(bufferevent_get_output(ws_state.current_bev),
+				head->payload, head->len, TEXT_FRAME);
+		}
+		free(head->payload);
+		free(head);
+		head = next;
+	}
+}
 
 int
 ws_publish_text(const char *payload)
 {
-	if (!payload) {
+	if (!payload || !ws_is_upgraded) {
 		return -1;
 	}
-	pthread_mutex_lock(&ws_state_lock);
-	if (!ws_state.upgraded || !ws_state.current_bev) {
-		pthread_mutex_unlock(&ws_state_lock);
+
+	ws_out_msg_t *msg = calloc(1, sizeof(*msg));
+	if (!msg) {
 		return -1;
 	}
-	ws_send(bufferevent_get_output(ws_state.current_bev), payload, strlen(payload), TEXT_FRAME);
-	pthread_mutex_unlock(&ws_state_lock);
+	msg->len = strlen(payload);
+	msg->payload = malloc(msg->len + 1);
+	if (!msg->payload) {
+		free(msg);
+		return -1;
+	}
+	memcpy(msg->payload, payload, msg->len + 1);
+
+	pthread_mutex_lock(&ws_out_lock);
+	if (!ws_is_upgraded || !ws_state.tx_ev || ws_out_queued >= WS_MAX_TX_QUEUE) {
+		pthread_mutex_unlock(&ws_out_lock);
+		free(msg->payload);
+		free(msg);
+		return -1;
+	}
+	if (ws_out_tail) {
+		ws_out_tail->next = msg;
+		ws_out_tail = msg;
+	} else {
+		ws_out_head = ws_out_tail = msg;
+	}
+	ws_out_queued++;
+	struct event *ev = ws_state.tx_ev;
+	pthread_mutex_unlock(&ws_out_lock);
+
+	event_active(ev, EV_WRITE, 0);
 	return 0;
 }
 
@@ -810,12 +899,14 @@ ws_control_cb(evutil_socket_t fd, short events, void *arg)
 	(void)events;
 	(void)arg;
 
+	ws_tx_drain_cb(-1, 0, NULL);
+
 	if (!ws_reconnect_requested) {
 		return;
 	}
 
 	ws_reconnect_requested = 0;
-	debug(LOG_INFO, "WebSocket reconnect requested by hotplugin event");
+	debug(LOG_INFO, "WebSocket reconnect requested");
 	cleanup_ws_connection();
 	reconnect_websocket();
 }
@@ -825,7 +916,7 @@ ws_control_cb(evutil_socket_t fd, short events, void *arg)
  *
  * Handles incoming WebSocket data including:
  * - Initial HTTP upgrade handshake verification 
- * - Processing of WebSocket frames after upgrade
+ * - Processing of WebSocket frames after upgrade (dynamically handling >1KB and multi-frame buffers)
  * - Sending initial connect message and starting heartbeat
  *
  * @param b_ws The WebSocket bufferevent
@@ -837,38 +928,40 @@ ws_read_cb(struct bufferevent *b_ws, void *ctx)
 	(void)ctx;
 	struct evbuffer *input = bufferevent_get_input(b_ws);
 
-	// Handle HTTP upgrade handshake
+	// Handle HTTP upgrade handshake dynamically via evbuffer search
 	if (!ws_state.upgraded) {
-		struct evbuffer_ptr eoh = evbuffer_search(input, "\r\n\r\n", 4, NULL);
-		if (eoh.pos < 0) {
-			if (evbuffer_get_length(input) > 4096) {
-				debug(LOG_ERR, "WebSocket handshake response too large");
-				cleanup_ws_connection();
-				schedule_reconnect(2);
+		struct evbuffer_ptr pos = evbuffer_search(input, "\r\n\r\n", 4, NULL);
+		if (pos.pos < 0) {
+			if (evbuffer_get_length(input) > 8192) {
+				debug(LOG_ERR, "WebSocket HTTP upgrade response too large");
+				ws_request_reconnect();
+				return;
 			}
+			debug(LOG_DEBUG, "Incomplete HTTP response");
 			return;
 		}
-		size_t hdr_len = (size_t)eoh.pos + 4;
-		char *hdr = malloc(hdr_len + 1);
-		if (!hdr) return;
-		evbuffer_remove(input, hdr, hdr_len);
-		hdr[hdr_len] = '\0';
 
-		// Verify upgrade response
-		if (strncmp(hdr, "HTTP/1.1 101", strlen("HTTP/1.1 101")) != 0 
-			|| !strstr(hdr, WS_ACCEPT)) {
-			debug(LOG_ERR, "Invalid WebSocket upgrade response");
-			free(hdr);
-			cleanup_ws_connection();
-			schedule_reconnect(2);
+		size_t hdr_len = (size_t)pos.pos + 4;
+		char *hdr_buf = malloc(hdr_len + 1);
+		if (!hdr_buf) {
+			ws_request_reconnect();
 			return;
 		}
-		free(hdr);
+		evbuffer_remove(input, hdr_buf, hdr_len);
+		hdr_buf[hdr_len] = '\0';
+
+		if (strncmp(hdr_buf, "HTTP/1.1 101", strlen("HTTP/1.1 101")) != 0 ||
+		    !strstr(hdr_buf, WS_ACCEPT)) {
+			free(hdr_buf);
+			debug(LOG_ERR, "Invalid WebSocket upgrade response");
+			ws_request_reconnect();
+			return;
+		}
+		free(hdr_buf);
 
 		debug(LOG_DEBUG, "WebSocket upgrade successful");
-		pthread_mutex_lock(&ws_state_lock);
 		ws_state.upgraded = true;
-		pthread_mutex_unlock(&ws_state_lock);
+		ws_is_upgraded = 1;
 
 		// Mark auth server as online when WebSocket connection is established
 		mark_auth_online();
@@ -884,43 +977,83 @@ ws_read_cb(struct bufferevent *b_ws, void *ctx)
 		start_ws_heartbeat(b_ws);
 	}
 
-	// Process all complete WebSocket frames in input buffer
-	while (ws_state.upgraded && ws_state.current_bev == b_ws && evbuffer_get_length(input) >= 2) {
-		uint8_t hdr[14];
+	// Process all complete WebSocket frames queued in input evbuffer
+	while (ws_state.upgraded && !ws_reconnect_requested) {
 		size_t avail = evbuffer_get_length(input);
-		evbuffer_copyout(input, hdr, avail < 14 ? avail : 14);
-
-		bool masked = !!(hdr[1] & 0x80);
-		uint64_t plen = hdr[1] & 0x7F;
-		size_t hlen = 2 + (masked ? 4 : 0);
-
-		if (plen == 126) {
-			if (avail < hlen + 2) break;
-			plen = ntohs(*(uint16_t *)(hdr + 2));
-			hlen += 2;
-		} else if (plen == 127) {
-			if (avail < hlen + 8) break;
-			plen = ntohll(*(uint64_t *)(hdr + 2));
-			hlen += 8;
-		}
-
-		if (plen > 1024 * 1024) {
-			debug(LOG_ERR, "WebSocket frame too large: %llu bytes", (unsigned long long)plen);
-			cleanup_ws_connection();
-			schedule_reconnect(3);
-			return;
-		}
-
-		if (avail < hlen + (size_t)plen) {
+		if (avail < 2) {
 			break;
 		}
 
-		size_t total = hlen + (size_t)plen;
-		unsigned char *frame = malloc(total);
-		if (!frame) return;
-		evbuffer_remove(input, frame, total);
-		ws_receive(b_ws, frame, total);
-		free(frame);
+		unsigned char hdr[14];
+		size_t hdr_peek = avail < sizeof(hdr) ? avail : sizeof(hdr);
+		if (evbuffer_copyout(input, hdr, hdr_peek) < 0) {
+			break;
+		}
+
+		uint8_t opcode = hdr[0] & 0x0F;
+		bool is_control = (opcode & 0x08) != 0;
+		bool masked = !!(hdr[1] & 0x80);
+		uint64_t payload_len = hdr[1] & 0x7F;
+		size_t header_len = 2 + (masked ? 4 : 0);
+
+		if (is_control && payload_len > 125) {
+			debug(LOG_ERR, "WebSocket control frame length %llu invalid", (unsigned long long)payload_len);
+			uint16_t close_code = htons(1002);
+			ws_send(bufferevent_get_output(b_ws), (const char *)&close_code, 2, CLOSING_FRAME);
+			ws_request_reconnect();
+			break;
+		}
+
+		if (payload_len == 126) {
+			header_len += 2;
+			if (avail < header_len) {
+				break;
+			}
+			uint16_t len16 = 0;
+			memcpy(&len16, hdr + 2, sizeof(len16));
+			payload_len = ntohs(len16);
+		} else if (payload_len == 127) {
+			header_len += 8;
+			if (avail < header_len) {
+				break;
+			}
+			uint64_t len64 = 0;
+			memcpy(&len64, hdr + 2, sizeof(len64));
+			payload_len = ntohll(len64);
+			if (payload_len & (1ULL << 63)) {
+				debug(LOG_ERR, "WebSocket frame MSB set in 64-bit length");
+				ws_request_reconnect();
+				break;
+			}
+		}
+
+		if (payload_len > WS_MAX_FRAME_PAYLOAD) {
+			debug(LOG_ERR, "WebSocket frame payload exceeds max (%llu)", (unsigned long long)payload_len);
+			uint16_t close_code = htons(1009);
+			ws_send(bufferevent_get_output(b_ws), (const char *)&close_code, 2, CLOSING_FRAME);
+			ws_request_reconnect();
+			break;
+		}
+
+		size_t frame_len = header_len + (size_t)payload_len;
+		if (avail < frame_len) {
+			break;
+		}
+
+		unsigned char *frame_buf = malloc(frame_len);
+		if (!frame_buf) {
+			debug(LOG_ERR, "OOM allocating %zu-byte WebSocket frame buffer", frame_len);
+			ws_request_reconnect();
+			break;
+		}
+
+		evbuffer_remove(input, frame_buf, frame_len);
+		ssize_t consumed = ws_receive(b_ws, frame_buf, frame_len);
+		free(frame_buf);
+
+		if (consumed <= 0) {
+			break;
+		}
 	}
 }
 
@@ -1076,6 +1209,7 @@ wsevent_connection_cb(struct bufferevent* b_ws, short events, void *ctx)
 			ws_state.heartbeat_ev = NULL;
 		}
 		ws_state.upgraded = false;
+		ws_is_upgraded = 0;
 
 		// Calculate reconnect delay - longer for EOF
 		int delay = (events & BEV_EVENT_EOF) ? 5 : 2;
@@ -1117,16 +1251,16 @@ cleanup_ws_connection(void)
 	// and processes reconnect requests. It must persist across connection
 	// lifecycles. It is only freed during final thread shutdown.
 
-	// Reset connection state & free bufferevent under ws_state_lock
-	pthread_mutex_lock(&ws_state_lock);
+	// Reset connection state
 	ws_state.upgraded = false;
+	ws_is_upgraded = 0;
+	ws_clear_tx_queue();
 
 	// Free the bufferevent - this will automatically free any associated SSL object
 	if (ws_state.current_bev) {
 		bufferevent_free(ws_state.current_bev); // This will close the socket fd and free SSL
 		ws_state.current_bev = NULL;
 	}
-	pthread_mutex_unlock(&ws_state_lock);
 }
 
 /**
@@ -1152,6 +1286,7 @@ reconnect_websocket(void)
 
 	// Reset upgrade state for the new connection
 	ws_state.upgraded = false;
+	ws_is_upgraded = 0;
 
 	// Regenerate WebSocket handshake keys for the new connection
 	// Each new WebSocket connection requires a fresh Sec-WebSocket-Key
@@ -1216,6 +1351,7 @@ reconnect_websocket(void)
 static int 
 setup_ssl(const char *hostname) // hostname parameter is no longer strictly needed here but can be kept for now
 {
+	(void)hostname;
 	if (!RAND_poll()) {
 		debug(LOG_ERR, "RAND_poll() failed");
 		return -1;
@@ -1226,12 +1362,13 @@ setup_ssl(const char *hostname) // hostname parameter is no longer strictly need
 		debug(LOG_ERR, "SSL_CTX_new() failed");
 		return -1;
 	}
+
 	SSL_CTX_set_min_proto_version(ssl_state.ctx, TLS1_2_VERSION);
 	SSL_CTX_set_default_verify_paths(ssl_state.ctx);
 	SSL_CTX_set_verify(ssl_state.ctx, SSL_VERIFY_PEER, NULL);
 
 	// The SSL object (ssl_state.ssl) will be created per connection in create_ws_bufferevent.
-	// The SSL_set_tlsext_host_name() will also be called there.
+	// SNI + peer/hostname verification will also be called there.
 
 	return 0;
 }
@@ -1298,6 +1435,7 @@ connect_ws_server(t_ws_server *ws_server)
 		if (ret >= 0) {
 			ws_state.current_bev = ws_bev;
 			ws_state.upgraded = false;
+		ws_is_upgraded = 0;
 			debug(LOG_INFO, "Initial WebSocket connection attempt started successfully after %d attempt(s)", retry_count + 1);
 			return 0;
 		}
@@ -1366,12 +1504,22 @@ thread_websocket(void *arg)
 
 cleanup:
 	cleanup_ws_connection(); /* Frees current_bev, its SSL, and heartbeat */
-	// Free control_ev during final thread shutdown (not freed by cleanup_ws_connection)
-	if (ws_state.control_ev) {
-		event_del(ws_state.control_ev);
-		event_free(ws_state.control_ev);
-		ws_state.control_ev = NULL;
+	// Free control_ev / tx_ev during final thread shutdown (not freed by cleanup_ws_connection)
+	pthread_mutex_lock(&ws_out_lock);
+	struct event *cev = ws_state.control_ev;
+	struct event *tev = ws_state.tx_ev;
+	ws_state.control_ev = NULL;
+	ws_state.tx_ev = NULL;
+	pthread_mutex_unlock(&ws_out_lock);
+	if (cev) {
+		event_del(cev);
+		event_free(cev);
 	}
+	if (tev) {
+		event_del(tev);
+		event_free(tev);
+	}
+	ws_clear_tx_queue();
 	if (ws_state.base) {
 		event_base_free(ws_state.base);
 		ws_state.base = NULL;
@@ -1392,4 +1540,10 @@ void
 ws_request_reconnect(void)
 {
 	ws_reconnect_requested = 1;
+	pthread_mutex_lock(&ws_out_lock);
+	struct event *cev = ws_state.control_ev;
+	pthread_mutex_unlock(&ws_out_lock);
+	if (cev) {
+		event_active(cev, EV_TIMEOUT, 0);
+	}
 }

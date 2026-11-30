@@ -463,6 +463,7 @@ void handle_get_wireguard_vpn_request(json_object *j_req, api_transport_context_
     if (uci_open_package("network", &ctx, &pkg) != 0) {
         api_response_set_error(j_response, 3001, "Failed to open network config");
         send_json_response(transport, j_response);
+        json_object_put(j_response);
         return;
     }
 
@@ -504,13 +505,19 @@ void handle_get_wireguard_vpn_request(json_object *j_req, api_transport_context_
 
     uci_close_package(ctx, pkg);
 
-    if (j_interface) {
-        json_object_object_add(j_data, "interface", j_interface);
+    if (j_data) {
+        if (j_interface) {
+            json_object_object_add(j_data, "interface", j_interface);
+        }
+        json_object_object_add(j_data, "peers", j_peers);
+    } else {
+        if (j_interface) json_object_put(j_interface);
+        json_object_put(j_peers);
     }
-    json_object_object_add(j_data, "peers", j_peers);
 
     api_response_set_success(j_response, "OK");
     send_json_response(transport, j_response);
+    json_object_put(j_response);
 }
 
 void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_t *transport) {
@@ -519,6 +526,7 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
         json_object *j_err = api_response_new("set_wireguard_vpn_response");
         api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
         send_json_response(transport, j_err);
+        json_object_put(j_err);
         return;
     }
 
@@ -527,6 +535,7 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
         json_object *j_err = api_response_new("set_wireguard_vpn_response");
         api_response_set_error(j_err, 1000, "Missing or invalid 'interface' object");
         send_json_response(transport, j_err);
+        json_object_put(j_err);
         return;
     }
 
@@ -536,6 +545,7 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
         json_object *j_err = api_response_new("set_wireguard_vpn_response");
         api_response_set_error(j_err, 3001, "Failed to open network config");
         send_json_response(transport, j_err);
+        json_object_put(j_err);
         return;
     }
 
@@ -658,6 +668,7 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
         json_object *j_err = api_response_new("set_wireguard_vpn_response");
         api_response_set_error(j_err, 3000, "Failed to update wireguard config");
         send_json_response(transport, j_err);
+        json_object_put(j_err);
         return;
     }
 
@@ -678,6 +689,7 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
         api_response_set_success(j_resp, "WireGuard VPN configuration updated and applied");
     }
     send_json_response(transport, j_resp);
+    json_object_put(j_resp);
 }
 
 void handle_get_wireguard_vpn_status_request(json_object *j_req, api_transport_context_t *transport) {
@@ -696,6 +708,7 @@ void handle_get_wireguard_vpn_status_request(json_object *j_req, api_transport_c
             json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
         }
         send_json_response(transport, j_resp);
+        json_object_put(j_resp);
         free(out);
         return;
     }
@@ -707,6 +720,7 @@ void handle_get_wireguard_vpn_status_request(json_object *j_req, api_transport_c
             json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
         }
         send_json_response(transport, j_resp);
+        json_object_put(j_resp);
         free(out);
         return;
     }
@@ -717,6 +731,7 @@ void handle_get_wireguard_vpn_status_request(json_object *j_req, api_transport_c
         json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
     }
     send_json_response(transport, j_resp);
+    json_object_put(j_resp);
 
     free(out);
 }
@@ -897,6 +912,7 @@ void handle_get_vpn_routes_request(json_object *j_req, api_transport_context_t *
             json_object_object_add(j_data, "tunnel_up", json_object_new_boolean(0));
         }
         send_json_response(transport, j_resp);
+        json_object_put(j_resp);
         free(out);
         return;
     }
@@ -932,8 +948,11 @@ void handle_get_vpn_routes_request(json_object *j_req, api_transport_context_t *
         json_object_object_add(j_data, "interface", json_object_new_string(WG_IFACE_NAME));
         json_object_object_add(j_data, "routes", j_routes);
         json_object_object_add(j_data, "tunnel_up", json_object_new_boolean(wg_exit == 0 ? 1 : 0));
+    } else {
+        json_object_put(j_routes);
     }
     send_json_response(transport, j_resp);
+    json_object_put(j_resp);
     free(out);
 }
 
@@ -944,6 +963,7 @@ void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *
         json_object *j_err = api_response_new("set_vpn_routes_response");
         api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
         send_json_response(transport, j_err);
+        json_object_put(j_err);
         return;
     }
 
@@ -1112,6 +1132,7 @@ void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *
         json_object_object_add(j_data, "failed", json_object_new_int(failed));
     }
     send_json_response(transport, j_resp);
+    json_object_put(j_resp);
 }
 
 void handle_delete_vpn_routes_request(json_object *j_req, api_transport_context_t *transport)
@@ -1121,6 +1142,7 @@ void handle_delete_vpn_routes_request(json_object *j_req, api_transport_context_
         json_object *j_err = api_response_new("delete_vpn_routes_response");
         api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
         send_json_response(transport, j_err);
+        json_object_put(j_err);
         return;
     }
 
@@ -1209,4 +1231,5 @@ void handle_delete_vpn_routes_request(json_object *j_req, api_transport_context_
         json_object_object_add(j_data, "flush_all", json_object_new_boolean(flush_all));
     }
     send_json_response(transport, j_resp);
+    json_object_put(j_resp);
 }

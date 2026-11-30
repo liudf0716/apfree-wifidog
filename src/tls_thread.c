@@ -159,54 +159,78 @@ is_address_exist(t_ip_trusted **ips, const char *ip, int family) {
  */ 
 static void 
 check_auth_server_available_cb(int errcode, struct evutil_addrinfo *res, void *ptr) {
-	t_auth_serv *auth_server = (t_auth_serv *)ptr;
-	t_ip_trusted **ips_auth_server = &auth_server->ips_auth_server;
+	char *target_host = (char *)ptr;
 	if (errcode || !res) { 
 		debug (LOG_INFO, "dns query error : %s", evutil_gai_strerror(errcode));
 		mark_auth_offline();
-		LOCK_CONFIG();
-		mark_auth_server_bad(auth_server);
-		UNLOCK_CONFIG();
+		if (target_host) {
+			LOCK_CONFIG();
+			for (t_auth_serv *s = config_get_config()->auth_servers; s; s = s->next) {
+				if (s->authserv_hostname && strcmp(s->authserv_hostname, target_host) == 0) {
+					mark_auth_server_bad(s);
+					break;
+				}
+			}
+			UNLOCK_CONFIG();
+		}
+		if (res)
+			evutil_freeaddrinfo(res);
+		free(target_host);
 		return;
 	}
 	debug(LOG_INFO, "auth server dns resolve success");
 
-	struct evutil_addrinfo *addr = res;
-	for (; addr != NULL; addr = addr->ai_next) {
-		if (addr->ai_family == PF_INET) {
-			char ip[INET_ADDRSTRLEN] = {0};
-			struct sockaddr_in *sin = (struct sockaddr_in*)addr->ai_addr;
-			evutil_inet_ntop(AF_INET, &sin->sin_addr, ip, INET_ADDRSTRLEN);
-			LOCK_CONFIG();
-			int exists = is_address_exist(ips_auth_server, ip, AF_INET);
-			if (!exists) {
-				if (auth_server->last_ip) {
-					free(auth_server->last_ip);
-				}
-				auth_server->last_ip = safe_strdup(ip);
+	int updated = 0;
+	LOCK_CONFIG();
+	t_auth_serv *auth_server = NULL;
+	if (target_host) {
+		for (t_auth_serv *s = config_get_config()->auth_servers; s; s = s->next) {
+			if (s->authserv_hostname && strcmp(s->authserv_hostname, target_host) == 0) {
+				auth_server = s;
+				break;
 			}
-			UNLOCK_CONFIG();
-			if (!exists)
-				fw_set_authservers();
-		} else if (addr->ai_family == PF_INET6) {
-			char ip[INET6_ADDRSTRLEN] = {0};
-			struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)addr->ai_addr;
-			evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, ip, INET6_ADDRSTRLEN);
-			LOCK_CONFIG();
-			int exists = is_address_exist(ips_auth_server, ip, AF_INET6);
-			if (!exists) {
-				if (auth_server->last_ip) {
-					free(auth_server->last_ip);
-				}
-				auth_server->last_ip = safe_strdup(ip);
-			}
-			UNLOCK_CONFIG();
-			if (!exists)
-				fw_set_authservers();
 		}
 	}
 
+	if (auth_server) {
+		t_ip_trusted **ips_auth_server = &auth_server->ips_auth_server;
+		struct evutil_addrinfo *addr = res;
+		for (; addr != NULL; addr = addr->ai_next) {
+			if (addr->ai_family == PF_INET) {
+				char ip[INET_ADDRSTRLEN] = {0};
+				struct sockaddr_in *sin = (struct sockaddr_in*)addr->ai_addr;
+				evutil_inet_ntop(AF_INET, &sin->sin_addr, ip, INET_ADDRSTRLEN);
+				if (is_address_exist(ips_auth_server, ip, AF_INET)) {
+					continue;
+				}
+				if (auth_server->last_ip) {
+					free(auth_server->last_ip);
+				}
+				auth_server->last_ip = safe_strdup(ip);
+				updated = 1;
+			} else if (addr->ai_family == PF_INET6) {
+				char ip[INET6_ADDRSTRLEN] = {0};
+				struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)addr->ai_addr;
+				evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, ip, INET6_ADDRSTRLEN);
+				if (is_address_exist(ips_auth_server, ip, AF_INET6)) {
+					continue;
+				}
+				if (auth_server->last_ip) {
+					free(auth_server->last_ip);
+				}
+				auth_server->last_ip = safe_strdup(ip);
+				updated = 1;
+			}
+		}
+	}
+	UNLOCK_CONFIG();
+
 	evutil_freeaddrinfo(res);
+	free(target_host);
+
+	if (updated) {
+		fw_set_authservers();
+	}
 }
 
 /**
@@ -215,8 +239,18 @@ check_auth_server_available_cb(int errcode, struct evutil_addrinfo *res, void *p
  */ 
 static void 
 check_auth_server_available() {
-    t_auth_serv *auth_server = get_auth_server();
-	if (!auth_server) {
+	char *hostname = NULL;
+	t_auth_serv *auth_server = NULL;
+
+	LOCK_CONFIG();
+    auth_server = get_auth_server();
+	if (auth_server && auth_server->authserv_hostname) {
+		hostname = safe_strdup(auth_server->authserv_hostname);
+	}
+	UNLOCK_CONFIG();
+
+	if (!auth_server || !hostname) {
+		free(hostname);
 		if (!is_local_auth_mode())
 			debug(LOG_ERR, "no auth server, impossible here!!!");
 		return;
@@ -229,8 +263,8 @@ check_auth_server_available() {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
-    evdns_getaddrinfo( dnsbase, auth_server->authserv_hostname, NULL ,
-              &hints, check_auth_server_available_cb, auth_server);
+    evdns_getaddrinfo( dnsbase, hostname, NULL ,
+              &hints, check_auth_server_available_cb, hostname);
 }
 
 /**
@@ -439,15 +473,12 @@ tls_process_loop () {
 				 fast_retry_internet_check_cb, NULL);
 	event_add(&fast_retry_ev, &fast_tv);
 
-	/* Start portal cache child reaping timer */
-	portal_cache_start_reap_timer(base);
-
     event_base_dispatch (base);
 
 	event_del(&timeout);
 	event_del(&fast_retry_ev);
 	if (http) evhttp_free(http);
-	if (dnsbase) evdns_base_free(dnsbase, 0);
+	if (dnsbase) evdns_base_free(dnsbase, 1);
 	event_base_free(base);
 	
   	/* not reached; runs forever */

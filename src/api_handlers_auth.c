@@ -1164,6 +1164,10 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
     int port_copy = 0;
     s_config *config = config_get_config();
 
+    json_object *j_gws = NULL;
+    json_object *j_mqtt = NULL;
+    int has_mqtt = 0;
+
     LOCK_CONFIG();
     if (config && config->auth_servers) {
         if (config->auth_servers->authserv_hostname) {
@@ -1175,11 +1179,26 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
         }
     }
 
-    t_gateway_setting *gw_settings = NULL;
-    t_mqtt_server *mqtt_server = NULL;
-    if (config) {
-        gw_settings = config->gateway_settings;
-        mqtt_server = config->mqtt_server;
+    if (config && config->gateway_settings) {
+        j_gws = json_object_new_array();
+        t_gateway_setting *g = config->gateway_settings;
+        while (g) {
+            json_object *j_gw = json_object_new_object();
+            json_object_object_add(j_gw, "interface", json_object_new_string(g->gw_interface ? g->gw_interface : "N/A"));
+            json_object_object_add(j_gw, "gateway_id", json_object_new_string(g->gw_id ? g->gw_id : "N/A"));
+            json_object_object_add(j_gw, "ipv4", json_object_new_string(g->gw_address_v4 ? g->gw_address_v4 : "N/A"));
+            json_object_object_add(j_gw, "ipv6", json_object_new_string(g->gw_address_v6 ? g->gw_address_v6 : "N/A"));
+            json_object_object_add(j_gw, "channel", json_object_new_string(g->gw_channel ? g->gw_channel : "N/A"));
+            json_object_array_add(j_gws, j_gw);
+            g = g->next;
+        }
+    }
+    if (config && config->mqtt_server) {
+        has_mqtt = 1;
+        j_mqtt = json_object_new_object();
+        json_object_object_add(j_mqtt, "host", json_object_new_string(config->mqtt_server->hostname ? config->mqtt_server->hostname : "N/A"));
+        json_object_object_add(j_mqtt, "port", json_object_new_int(config->mqtt_server->port));
+        json_object_object_add(j_mqtt, "username", json_object_new_string(config->mqtt_server->username ? config->mqtt_server->username : "N/A"));
     }
     int gw_port = config ? config->gw_port : DEFAULT_GATEWAYPORT;
     int gw_https_port = config ? config->gw_https_port : DEFAULT_GATEWAY_HTTPS_PORT;
@@ -1229,21 +1248,7 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
     }
     json_object_object_add(j_data, "auth_server", j_auth);
 
-    if (gw_settings) {
-        LOCK_CONFIG();
-        json_object *j_gws = json_object_new_array();
-        t_gateway_setting *g = config_get_config()->gateway_settings;
-        while (g) {
-            json_object *j_gw = json_object_new_object();
-            json_object_object_add(j_gw, "interface", json_object_new_string(g->gw_interface ? g->gw_interface : "N/A"));
-            json_object_object_add(j_gw, "gateway_id", json_object_new_string(g->gw_id ? g->gw_id : "N/A"));
-            json_object_object_add(j_gw, "ipv4", json_object_new_string(g->gw_address_v4 ? g->gw_address_v4 : "N/A"));
-            json_object_object_add(j_gw, "ipv6", json_object_new_string(g->gw_address_v6 ? g->gw_address_v6 : "N/A"));
-            json_object_object_add(j_gw, "channel", json_object_new_string(g->gw_channel ? g->gw_channel : "N/A"));
-            json_object_array_add(j_gws, j_gw);
-            g = g->next;
-        }
-        UNLOCK_CONFIG();
+    if (j_gws) {
         json_object_object_add(j_data, "gateway_settings", j_gws);
     }
 
@@ -1264,14 +1269,7 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
     json_object_object_add(j_fw, "del_conntrack", json_object_new_boolean(del_conntrack));
     json_object_object_add(j_data, "firewall_status", j_fw);
 
-    if (mqtt_server) {
-        LOCK_CONFIG();
-        t_mqtt_server *ms = config_get_config()->mqtt_server;
-        json_object *j_mqtt = json_object_new_object();
-        json_object_object_add(j_mqtt, "host", json_object_new_string((ms && ms->hostname) ? ms->hostname : "N/A"));
-        json_object_object_add(j_mqtt, "port", json_object_new_int(ms ? ms->port : 0));
-        json_object_object_add(j_mqtt, "username", json_object_new_string((ms && ms->username) ? ms->username : "N/A"));
-        UNLOCK_CONFIG();
+    if (has_mqtt && j_mqtt) {
         json_object_object_add(j_mqtt, "connected", json_object_new_boolean(mqtt_is_connected()));
         json_object_object_add(j_data, "mqtt_server", j_mqtt);
     }
@@ -1353,21 +1351,18 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
         return;
     }
 
-    LOCK_CONFIG();
-    t_device_info *device_info = get_device_info();
-    if (!device_info) {
-        device_info = safe_malloc(sizeof(t_device_info));
-        memset(device_info, 0, sizeof(t_device_info));
-        config_get_config()->device_info = device_info;
-    }
+    const char *ap_device_id_in = NULL;
+    const char *ap_mac_address_in = NULL;
+    const char *ap_longitude_in = NULL;
+    const char *ap_latitude_in = NULL;
+    const char *location_id_in = NULL;
 
     json_object *j_ap_device_id, *j_ap_mac_address, *j_ap_longitude, *j_ap_latitude, *j_location_id;
 
     if (json_object_object_get_ex(j_device_info, "ap_device_id", &j_ap_device_id)) {
         const char *ap_device_id = json_object_get_string(j_ap_device_id);
         if (ap_device_id && strlen(ap_device_id) > 0 && strlen(ap_device_id) <= 64) {
-            if (device_info->ap_device_id) free(device_info->ap_device_id);
-            device_info->ap_device_id = safe_strdup(ap_device_id);
+            ap_device_id_in = ap_device_id;
             uci_set_value("wifidogx", "common", "ap_device_id", ap_device_id);
             debug(LOG_DEBUG, "Updated ap_device_id: %s", ap_device_id);
         } else {
@@ -1378,8 +1373,7 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
     if (json_object_object_get_ex(j_device_info, "ap_mac_address", &j_ap_mac_address)) {
         const char *ap_mac_address = json_object_get_string(j_ap_mac_address);
         if (ap_mac_address && strlen(ap_mac_address) > 0 && strlen(ap_mac_address) <= 18) {
-            if (device_info->ap_mac_address) free(device_info->ap_mac_address);
-            device_info->ap_mac_address = safe_strdup(ap_mac_address);
+            ap_mac_address_in = ap_mac_address;
             uci_set_value("wifidogx", "common", "ap_mac_address", ap_mac_address);
             debug(LOG_DEBUG, "Updated ap_mac_address: %s", ap_mac_address);
         } else {
@@ -1390,8 +1384,7 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
     if (json_object_object_get_ex(j_device_info, "ap_longitude", &j_ap_longitude)) {
         const char *ap_longitude = json_object_get_string(j_ap_longitude);
         if (ap_longitude && strlen(ap_longitude) > 0 && strlen(ap_longitude) <= 32) {
-            if (device_info->ap_longitude) free(device_info->ap_longitude);
-            device_info->ap_longitude = safe_strdup(ap_longitude);
+            ap_longitude_in = ap_longitude;
             uci_set_value("wifidogx", "common", "ap_longitude", ap_longitude);
             debug(LOG_DEBUG, "Updated ap_longitude: %s", ap_longitude);
         } else {
@@ -1402,8 +1395,7 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
     if (json_object_object_get_ex(j_device_info, "ap_latitude", &j_ap_latitude)) {
         const char *ap_latitude = json_object_get_string(j_ap_latitude);
         if (ap_latitude && strlen(ap_latitude) > 0 && strlen(ap_latitude) <= 32) {
-            if (device_info->ap_latitude) free(device_info->ap_latitude);
-            device_info->ap_latitude = safe_strdup(ap_latitude);
+            ap_latitude_in = ap_latitude;
             uci_set_value("wifidogx", "common", "ap_latitude", ap_latitude);
             debug(LOG_DEBUG, "Updated ap_latitude: %s", ap_latitude);
         } else {
@@ -1414,13 +1406,40 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
     if (json_object_object_get_ex(j_device_info, "location_id", &j_location_id)) {
         const char *location_id = json_object_get_string(j_location_id);
         if (location_id && strlen(location_id) > 0 && strlen(location_id) <= 64) {
-            if (device_info->location_id) free(device_info->location_id);
-            device_info->location_id = safe_strdup(location_id);
+            location_id_in = location_id;
             uci_set_value("wifidogx", "common", "location_id", location_id);
             debug(LOG_DEBUG, "Updated location_id: %s", location_id);
         } else {
             debug(LOG_WARNING, "Invalid location_id format");
         }
+    }
+
+    LOCK_CONFIG();
+    t_device_info *device_info = get_device_info();
+    if (!device_info) {
+        device_info = safe_malloc(sizeof(t_device_info));
+        memset(device_info, 0, sizeof(t_device_info));
+        config_get_config()->device_info = device_info;
+    }
+    if (ap_device_id_in) {
+        free(device_info->ap_device_id);
+        device_info->ap_device_id = safe_strdup(ap_device_id_in);
+    }
+    if (ap_mac_address_in) {
+        free(device_info->ap_mac_address);
+        device_info->ap_mac_address = safe_strdup(ap_mac_address_in);
+    }
+    if (ap_longitude_in) {
+        free(device_info->ap_longitude);
+        device_info->ap_longitude = safe_strdup(ap_longitude_in);
+    }
+    if (ap_latitude_in) {
+        free(device_info->ap_latitude);
+        device_info->ap_latitude = safe_strdup(ap_latitude_in);
+    }
+    if (location_id_in) {
+        free(device_info->location_id);
+        device_info->location_id = safe_strdup(location_id_in);
     }
     UNLOCK_CONFIG();
 
@@ -1437,8 +1456,10 @@ void handle_get_device_info_request(json_object *j_req, api_transport_context_t 
 
     debug(LOG_INFO, "Get device info request received");
 
+    LOCK_CONFIG();
     t_device_info *device_info = get_device_info();
     if (!device_info) {
+        UNLOCK_CONFIG();
         api_response_set_error(j_response, 3001, "Device info not available");
         send_json_response(transport, j_response);
         json_object_put(j_response);
@@ -1460,6 +1481,7 @@ void handle_get_device_info_request(json_object *j_req, api_transport_context_t 
     if (device_info->location_id) {
         json_object_object_add(j_data, "location_id", json_object_new_string(device_info->location_id));
     }
+    UNLOCK_CONFIG();
 
     api_response_set_success(j_response, "OK");
 
@@ -1727,46 +1749,84 @@ void handle_get_trusted_mac_request(json_object *j_req, api_transport_context_t 
     json_object_put(j_response);
 }
 
-static void sync_mac_array_to_uci(json_object *j_macs, const char *uci_option, void (*apply_fn)(const char *))
+static int
+sync_mac_list_common(json_object *j_macs, const char *uci_opt, bool is_trusted,
+                     json_object *j_response)
 {
-    int len = json_object_array_length(j_macs);
-    if (len <= 0) return;
-
-    size_t buf_len = (size_t)len * 18 + 16;
+    /* Validate all MAC entries first before clearing existing config/UCI */
+    size_t len = j_macs ? json_object_array_length(j_macs) : 0;
+    size_t buf_len = len * 18 + 16;
     char *buf = calloc(1, buf_len);
-    if (!buf) return;
-
-    char *p = buf;
-    for (int i = 0; i < len; i++) {
-        json_object *j_mac = json_object_array_get_idx(j_macs, i);
-        if (!json_object_is_type(j_mac, json_type_string)) continue;
-        const char *mac = json_object_get_string(j_mac);
-        if (!mac || !is_valid_mac(mac)) continue;
-
-        size_t used = (size_t)(p - buf);
-        size_t mlen = strlen(mac);
-        if (used + (p != buf ? 1 : 0) + mlen + 1 > buf_len) break;
-
-        uci_add_list_value("wifidogx", "common", uci_option, mac);
-        if (p != buf) { *p++ = ','; used++; }
-        int n = snprintf(p, buf_len - used, "%s", mac);
-        if (n > 0) p += n;
+    if (!buf) {
+        api_response_set_error(j_response, 3000, "Memory allocation failed");
+        return -1;
     }
-    if (buf[0] != '\0' && apply_fn) apply_fn(buf);
+
+    size_t offset = 0;
+    size_t added = 0;
+    for (size_t i = 0; i < len; i++) {
+        json_object *j_mac = json_object_array_get_idx(j_macs, i);
+        if (!j_mac || !json_object_is_type(j_mac, json_type_string)) {
+            free(buf);
+            api_response_set_error(j_response, 1002, "MAC list elements must be strings");
+            return -1;
+        }
+        const char *mac = json_object_get_string(j_mac);
+        char norm_mac[18];
+        if (!mac || normalize_mac(mac, norm_mac, sizeof(norm_mac)) != 0 || !is_valid_mac(norm_mac)) {
+            free(buf);
+            api_response_set_error(j_response, 1002, "Invalid MAC address");
+            return -1;
+        }
+        int written = snprintf(buf + offset, buf_len - offset, "%s%s",
+                               (added > 0) ? "," : "", norm_mac);
+        if (written < 0 || (size_t)written >= buf_len - offset) {
+            free(buf);
+            api_response_set_error(j_response, 3000, "MAC list buffer overflow");
+            return -1;
+        }
+        offset += (size_t)written;
+        added++;
+    }
+
+    if (is_trusted)
+        clear_trusted_maclist();
+    else
+        clear_untrusted_mac_list();
+
+    uci_del_list_option("wifidogx", "common", uci_opt);
+
+    if (added > 0) {
+        char *copy = safe_strdup(buf);
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+            uci_add_list_value("wifidogx", "common", uci_opt, tok);
+        }
+        free(copy);
+
+        if (is_trusted)
+            add_trusted_maclist(buf);
+        else
+            parse_untrusted_mac_list(buf);
+    }
+
     free(buf);
+    return 0;
 }
 
 void handle_sync_trusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("sync_trusted_mac_response");
-
-    clear_trusted_maclist();
-    uci_del_list_option("wifidogx", "common", "trusted_macs");
-
     json_object *j_macs = NULL;
-    if (json_object_object_get_ex(j_req, "macs", &j_macs) && json_object_is_type(j_macs, json_type_array)) {
-        sync_mac_array_to_uci(j_macs, "trusted_macs", add_trusted_maclist);
-    } else if (json_object_object_get_ex(j_req, "values", &j_macs) && json_object_is_type(j_macs, json_type_array)) {
-        sync_mac_array_to_uci(j_macs, "trusted_macs", add_trusted_maclist);
+
+    if (!j_req ||
+        ((!json_object_object_get_ex(j_req, "macs", &j_macs) || !json_object_is_type(j_macs, json_type_array)) &&
+         (!json_object_object_get_ex(j_req, "values", &j_macs) || !json_object_is_type(j_macs, json_type_array)))) {
+        clear_trusted_maclist();
+        uci_del_list_option("wifidogx", "common", "trusted_macs");
+    } else if (sync_mac_list_common(j_macs, "trusted_macs", true, j_response) != 0) {
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
     }
 
     api_response_set_success(j_response, "Trusted MACs synchronized successfully");
@@ -1793,6 +1853,8 @@ void handle_get_untrusted_mac_request(json_object *j_req, api_transport_context_
 
     if (j_data) {
         json_object_object_add(j_data, "macs", j_macs);
+    } else {
+        json_object_put(j_macs);
     }
     api_response_set_success(j_response, "OK");
     send_json_response(transport, j_response);
@@ -1801,13 +1863,15 @@ void handle_get_untrusted_mac_request(json_object *j_req, api_transport_context_
 
 void handle_sync_untrusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("sync_untrusted_mac_response");
-
-    clear_untrusted_mac_list();
-    uci_del_list_option("wifidogx", "common", "untrust_macs");
-
     json_object *j_macs = NULL;
-    if (json_object_object_get_ex(j_req, "macs", &j_macs) && json_object_is_type(j_macs, json_type_array)) {
-        sync_mac_array_to_uci(j_macs, "untrust_macs", parse_untrusted_mac_list);
+
+    if (!j_req || !json_object_object_get_ex(j_req, "macs", &j_macs) || !json_object_is_type(j_macs, json_type_array)) {
+        clear_untrusted_mac_list();
+        uci_del_list_option("wifidogx", "common", "untrust_macs");
+    } else if (sync_mac_list_common(j_macs, "untrust_macs", false, j_response) != 0) {
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
     }
 
     api_response_set_success(j_response, "Untrusted MACs synchronized successfully");

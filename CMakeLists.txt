@@ -402,6 +402,10 @@ if(NOT UCI_INCLUDE_DIRS)
         message(FATAL_ERROR "UCI headers still not found after build and install. Please check the installation.")
     endif()
 endif()
+find_library(UCI_LIBRARIES NAMES uci HINTS /usr/local/lib /usr/lib)
+if(NOT UCI_LIBRARIES)
+    set(UCI_LIBRARIES uci)
+endif()
 
 # Find dependencies; install via apt (and source for mosquitto) if missing
 aw_ensure_pkg(LIBEVENT libevent libevent-dev)
@@ -486,7 +490,10 @@ include_directories(
 # Project include directory (compat headers, local headers)
 include_directories(${CMAKE_SOURCE_DIR}/include)
 
-enable_testing()
+option(BUILD_TESTING "Build unit tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+endif()
 
 # Add subdirectories
 add_subdirectory(src)

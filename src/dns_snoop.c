@@ -109,7 +109,11 @@ struct captive_domain_value {
 	uint8_t pad[3];
 };
 
+static pthread_mutex_t preload_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+static int preload_thread_running = 0;
+
 #ifdef HAVE_LIBBPF
+static pthread_mutex_t captive_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static int open_captive_map(void)
 {
 	int fd = bpf_obj_get(CAPTIVE_DOMAIN_MAP_PATH);
@@ -145,8 +149,8 @@ static int domain_to_wire_key(const char *domain, char *key, size_t keylen)
 }
 
 static int captive_map_fd = -1;
-static pthread_mutex_t captive_map_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Caller must hold captive_map_lock */
 static int get_captive_map_fd_locked(void)
 {
 	if (captive_map_fd < 0)
@@ -184,7 +188,7 @@ static int captive_domain_map_update(const char *domain, const char *ip,
 	if (ret < 0 && errno == EBADF) {
 		/* stale fd after aw-bpf reload recreated the map */
 		if (captive_map_fd == fd) {
-			close(fd);
+			close(captive_map_fd);
 			captive_map_fd = -1;
 		}
 		fd = get_captive_map_fd_locked();
@@ -231,16 +235,30 @@ int captive_domain_map_is_learned(const char *domain)
 		return 0;
 
 	struct captive_domain_value val;
+	int learned = 0;
+
 	pthread_mutex_lock(&captive_map_lock);
 	int fd = get_captive_map_fd_locked();
-	int found = (fd >= 0 && bpf_map_lookup_elem(fd, key, &val) == 0);
+	if (fd >= 0) {
+		int ret = bpf_map_lookup_elem(fd, key, &val);
+		if (ret < 0 && errno == EBADF) {
+			if (captive_map_fd == fd) {
+				close(captive_map_fd);
+				captive_map_fd = -1;
+			}
+			fd = get_captive_map_fd_locked();
+			if (fd >= 0)
+				ret = bpf_map_lookup_elem(fd, key, &val);
+		}
+		if (ret == 0)
+			learned = val.learned;
+	}
 	pthread_mutex_unlock(&captive_map_lock);
-	if (found)
-		return val.learned;
+	return learned;
 #else
 	(void)domain;
-#endif
 	return 0;
+#endif
 }
 
 static void *
@@ -289,6 +307,9 @@ thread_preload_captive_domains(void *arg)
 		      attempt + 1, unlearned);
 		sleep(5);
 	}
+	pthread_mutex_lock(&preload_thread_lock);
+	preload_thread_running = 0;
+	pthread_mutex_unlock(&preload_thread_lock);
 	return NULL;
 }
 
@@ -307,10 +328,17 @@ seed_captive_domain_map(void)
 
 	if (seeded > 0) {
 		debug(LOG_INFO, "Seeded %d captive domains into aw-bpf captive_domain_map", seeded);
-		pthread_t tid;
-		if (pthread_create(&tid, NULL, thread_preload_captive_domains, NULL) == 0) {
-			pthread_detach(tid);
+		pthread_mutex_lock(&preload_thread_lock);
+		if (!preload_thread_running) {
+			pthread_t tid;
+			preload_thread_running = 1;
+			if (pthread_create(&tid, NULL, thread_preload_captive_domains, NULL) == 0) {
+				pthread_detach(tid);
+			} else {
+				preload_thread_running = 0;
+			}
 		}
+		pthread_mutex_unlock(&preload_thread_lock);
 	} else {
 		debug(LOG_DEBUG, "captive_domain_map not ready yet; will learn if aw-bpf loads later");
 	}
