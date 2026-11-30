@@ -952,22 +952,24 @@ ev_http_callback_auth(struct evhttp_request *req, void *arg)
     logout = ev_http_find_query(req, "logout");
     LOCK_CLIENT_LIST();
     client = client_list_find_by_mac(mac);
-    UNLOCK_CLIENT_LIST();
-
-    if (logout) {
-        if (!client) {
-            evhttp_send_error(req, 200, "Logout request from unknown client");
-        } else {
-            debug(LOG_INFO, "Logout request from %s", client->ip);
-            logout_client(client);
-            evhttp_send_error(req, 200, "OK");
-        }
+    char *cip = (client && client->ip) ? safe_strdup(client->ip) : NULL;
+    if (logout && client) {
+        debug(LOG_INFO, "Logout request from %s", cip ? cip : "unknown");
+        UNLOCK_CLIENT_LIST();
+        logout_client(client);
+        evhttp_send_error(req, 200, "OK");
+    } else if (logout) {
+        UNLOCK_CLIENT_LIST();
+        evhttp_send_error(req, 200, "Logout request from unknown client");
     } else if (client) {
+        UNLOCK_CLIENT_LIST();
         s_config *config = config_get_config();
         ev_http_send_user_redirect_page(req, config->local_portal);
     } else {
+        UNLOCK_CLIENT_LIST();
         evhttp_send_error(req, 200, "Use portal auth; allow is pushed over MQTT/WebSocket");
     }
+    free(cip);
 
 CLEAN_UP:
     if (mac) free(mac);
@@ -1003,9 +1005,10 @@ ev_http_callback_disconnect(struct evhttp_request *req, void *arg)
 
     LOCK_CLIENT_LIST();
     t_client *client = client_list_find_by_mac(mac);
+    int matched = (client && client->token && strcmp(client->token, token) == 0);
     UNLOCK_CLIENT_LIST();
 
-    if (client && !strcmp(client->token, token)) {
+    if (matched) {
         logout_client(client);
         evhttp_send_error(req, HTTP_OK, "OK");
     } else {
@@ -1046,6 +1049,70 @@ gen_random_token(char *token, size_t len)
     token[len] = '\0';
 }
 
+static int
+escape_redirect_url(const char *url, char **js_out, char **html_out, char **hdr_out)
+{
+    if (!url) url = "";
+    size_t url_len = strlen(url);
+    char *js_url = malloc(url_len * 4 + 1);
+    char *html_url = malloc(url_len * 6 + 1);
+    char *hdr_url = malloc(url_len + 1);
+    if (!js_url || !html_url || !hdr_url) {
+        free(js_url);
+        free(html_url);
+        free(hdr_url);
+        return -1;
+    }
+
+    char *jdst = js_url;
+    char *hdst = html_url;
+    char *rdst = hdr_url;
+    for (const char *src = url; *src; src++) {
+        if (*src != '\r' && *src != '\n')
+            *rdst++ = *src;
+        switch (*src) {
+            case '\'':
+                *jdst++ = '\\'; *jdst++ = '\'';
+                memcpy(hdst, "&#39;", 5); hdst += 5;
+                break;
+            case '"':
+                *jdst++ = '\\'; *jdst++ = '"';
+                memcpy(hdst, "&quot;", 6); hdst += 6;
+                break;
+            case '\\':
+                *jdst++ = '\\'; *jdst++ = '\\';
+                *hdst++ = '\\';
+                break;
+            case '<':
+                memcpy(jdst, "\\x3c", 4); jdst += 4;
+                memcpy(hdst, "&lt;", 4); hdst += 4;
+                break;
+            case '>':
+                memcpy(jdst, "\\x3e", 4); jdst += 4;
+                memcpy(hdst, "&gt;", 4); hdst += 4;
+                break;
+            case '&':
+                *jdst++ = '&';
+                memcpy(hdst, "&amp;", 5); hdst += 5;
+                break;
+            case '\r':
+            case '\n':
+                break;
+            default:
+                *jdst++ = *src;
+                *hdst++ = *src;
+                break;
+        }
+    }
+    *jdst = '\0';
+    *hdst = '\0';
+    *rdst = '\0';
+    if (js_out) *js_out = js_url; else free(js_url);
+    if (html_out) *html_out = html_url; else free(html_url);
+    if (hdr_out) *hdr_out = hdr_url; else free(hdr_url);
+    return 0;
+}
+
 void
 ev_http_send_user_redirect_page(struct evhttp_request *req, const char *redir_url)
 {
@@ -1077,7 +1144,16 @@ ev_http_send_user_redirect_page(struct evhttp_request *req, const char *redir_ur
         return;
     }
 
-    evbuffer_add_printf(evb, REDIRECT_PAGE_TEMPLATE, redir_url, redir_url);
+    char *js_url = NULL, *html_url = NULL;
+    if (escape_redirect_url(redir_url, &js_url, &html_url, NULL) < 0) {
+        evbuffer_free(evb);
+        evhttp_send_error(req, HTTP_INTERNAL, "Failed to allocate redirect buffer");
+        return;
+    }
+
+    evbuffer_add_printf(evb, REDIRECT_PAGE_TEMPLATE, js_url, html_url);
+    free(js_url);
+    free(html_url);
     evhttp_add_header(evhttp_request_get_output_headers(req), "Connection", "close");
     evhttp_add_header(evhttp_request_get_output_headers(req), 
                      "Content-Type", "text/html; charset=UTF-8");
@@ -1188,15 +1264,19 @@ ev_http_callback_local_auth(struct evhttp_request *req, void *arg)
         ev_http_send_user_redirect_page(req, config->local_portal);
         goto END;
     }
+    char *cip = client->ip ? safe_strdup(client->ip) : NULL;
+    char *cip6 = client->ip6 ? safe_strdup(client->ip6) : NULL;
     UNLOCK_CLIENT_LIST();
 
-    if (client->ip && client->ip6) {
-        debug(LOG_INFO, "Local pass %s %s %s", arp_mac, client->ip, client->ip6);
+    if (cip && cip6) {
+        debug(LOG_INFO, "Local pass %s %s %s", arp_mac, cip, cip6);
         ev_http_send_redirect(req, config->local_portal, "Redirect to internet", 0);
     } else {
         debug(LOG_INFO, "Local pass %s %s", arp_mac, peer_ip);
         ev_http_send_redirect(req, config->local_portal, "Redirect to internet", 1000);
     }
+    free(cip);
+    free(cip6);
 
 END:
     if (claimed_mac) free((void *)claimed_mac);
@@ -1271,6 +1351,10 @@ ev_http_callback_device(struct evhttp_request *req, void *arg)
     if (!(client_ip = ev_http_find_query(req, "client_ip"))) {
         evhttp_send_error(req, HTTP_OK, "Client IP must be specified");
         return;
+    }
+    if (!is_valid_ip(client_ip) && !is_valid_ip6(client_ip)) {
+        evhttp_send_error(req, HTTP_OK, "Invalid client IP");
+        goto cleanup;
     }
 
     // Get network interface for client IP
@@ -1356,7 +1440,6 @@ ev_http_read_html_file(const char *filename, struct evbuffer *evb)
         return NULL;
     }
 
-    close(fd);
     return evb;
 }
 
@@ -1376,9 +1459,16 @@ ev_http_send_js_redirect(struct evhttp_request *req, const char *redir_url)
         return;
     }
 	
+    char *js_url = NULL, *hdr_url = NULL;
+    if (escape_redirect_url(redir_url, &js_url, NULL, &hdr_url) < 0) {
+        evbuffer_free(evb);
+        evhttp_send_error(req, HTTP_INTERNAL, "Failed to allocate redirect buffer");
+        return;
+    }
+
     pthread_mutex_lock(&g_resource_lock);
     evbuffer_add(evb, wifidog_redir_html->front, wifidog_redir_html->front_len);
-    evbuffer_add_printf(evb, WIFIDOG_REDIR_HTML_CONTENT, redir_url);
+    evbuffer_add_printf(evb, WIFIDOG_REDIR_HTML_CONTENT, js_url);
     evbuffer_add(evb, wifidog_redir_html->rear, wifidog_redir_html->rear_len);
     pthread_mutex_unlock(&g_resource_lock);
 
@@ -1389,9 +1479,12 @@ ev_http_send_js_redirect(struct evhttp_request *req, const char *redir_url)
 	evhttp_add_header(evhttp_request_get_output_headers(req),
 		    "Expires", "0");
 	evhttp_add_header(evhttp_request_get_output_headers(req),
-		    "Location", redir_url);
+		    "Location", hdr_url);
 	evhttp_add_header(evhttp_request_get_output_headers(req),
 		    "Connection", "close");
+
+    free(js_url);
+    free(hdr_url);
 
     evhttp_send_reply(req, 200, "OK", evb);
 

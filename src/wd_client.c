@@ -343,10 +343,26 @@ wd_make_request(struct wd_request_context *request_ctx,
 			return 1;
 		}
 
-		if (!SSL_set_tlsext_host_name(req_ssl, auth_server->authserv_hostname)) {
-			debug(LOG_ERR, "Failed to set SSL hostname for auth server request");
-			SSL_free(req_ssl);
-			return 1;
+		{
+			struct in_addr addr4;
+			struct in6_addr addr6;
+			int is_ip = (inet_pton(AF_INET, auth_server->authserv_hostname, &addr4) == 1 ||
+				     inet_pton(AF_INET6, auth_server->authserv_hostname, &addr6) == 1);
+			if (!is_ip) {
+				if (!SSL_set_tlsext_host_name(req_ssl, auth_server->authserv_hostname) ||
+				    SSL_set1_host(req_ssl, auth_server->authserv_hostname) != 1) {
+					debug(LOG_ERR, "Failed to set SSL hostname for auth server request");
+					SSL_free(req_ssl);
+					return 1;
+				}
+			} else {
+				X509_VERIFY_PARAM *param = SSL_get0_param(req_ssl);
+				if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, auth_server->authserv_hostname) != 1) {
+					debug(LOG_ERR, "Failed to set SSL IP verify for auth server request");
+					SSL_free(req_ssl);
+					return 1;
+				}
+			}
 		}
 
 		bev = bufferevent_openssl_socket_new(base, -1, req_ssl,

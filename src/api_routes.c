@@ -101,10 +101,10 @@ static const api_route_entry_t api_routes[] = {
 	{"sync_trusted_wildcard_domains",   handle_sync_trusted_wildcard_domains_request},
     {"get_trusted_wildcard_domains",    handle_get_trusted_wildcard_domains_request},
     // Trusted MACs (added)
-    {"sync_trusted_mac",                handle_sync_trusted_mac_request},
+    {"sync_trusted_mac",                handle_sync_trusted_mac_request, API_ACL_PRIVILEGED},
     {"get_trusted_mac",                 handle_get_trusted_mac_request},
     // Untrusted MACs (blacklist)
-    {"sync_untrusted_mac",              handle_sync_untrusted_mac_request},
+    {"sync_untrusted_mac",              handle_sync_untrusted_mac_request, API_ACL_PRIVILEGED},
     {"get_untrusted_mac",               handle_get_untrusted_mac_request},
 
 	// End marker

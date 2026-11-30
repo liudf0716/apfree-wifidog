@@ -803,6 +803,9 @@ setup_http_server(struct evhttp *http, struct event_base *base)
             debug(LOG_ERR, "Failed to create SSL context");
             return 0;
         }
+        SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
+        SSL_CTX_set_default_verify_paths(ssl_ctx);
+        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
 
         SSL *ssl = SSL_new(ssl_ctx);
         if (!ssl) {
@@ -811,11 +814,28 @@ setup_http_server(struct evhttp *http, struct event_base *base)
             return 0;
         }
 
-        if (!SSL_set_tlsext_host_name(ssl, auth_server->authserv_hostname)) {
-            debug(LOG_ERR, "SSL_set_tlsext_host_name failed");
-            SSL_free(ssl);
-            SSL_CTX_free(ssl_ctx);
-            return 0;
+        {
+            struct in_addr addr4;
+            struct in6_addr addr6;
+            int is_ip = (inet_pton(AF_INET, auth_server->authserv_hostname, &addr4) == 1 ||
+                         inet_pton(AF_INET6, auth_server->authserv_hostname, &addr6) == 1);
+            if (!is_ip) {
+                if (!SSL_set_tlsext_host_name(ssl, auth_server->authserv_hostname) ||
+                    SSL_set1_host(ssl, auth_server->authserv_hostname) != 1) {
+                    debug(LOG_ERR, "SSL hostname setup failed");
+                    SSL_free(ssl);
+                    SSL_CTX_free(ssl_ctx);
+                    return 0;
+                }
+            } else {
+                X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+                if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, auth_server->authserv_hostname) != 1) {
+                    debug(LOG_ERR, "SSL IP verify setup failed");
+                    SSL_free(ssl);
+                    SSL_CTX_free(ssl_ctx);
+                    return 0;
+                }
+            }
         }
     
         // Assign to the static pointer after successful creation

@@ -392,7 +392,7 @@ void config_init(void)
 	config.portal_ticket_required  = 0;
 	config.enable_remote_shell     = 0;
 	config.enable_privileged_ops   = 0;
-	config.privileged_ops_secret   = safe_strdup(DEFAULT_PRIVILEGED_OPS_SECRET);
+	config.privileged_ops_secret   = NULL;
 
 	// Initialize device info
 	config.device_info = NULL;
@@ -459,8 +459,12 @@ parse_subnet_v4(const char *subnet, uint32_t *addr, uint32_t *mask)
 		return false;
 	}
 
-	char ip[16]={0};
-	strncpy(ip, subnet, slash - subnet);
+	char ip[16] = {0};
+	if (slash <= subnet || (size_t)(slash - subnet) >= sizeof(ip)) {
+		debug(LOG_ERR, "Invalid subnet IP length");
+		return false;
+	}
+	memcpy(ip, subnet, (size_t)(slash - subnet));
 	ip[slash - subnet] = '\0';
 
 	struct in_addr in;
@@ -1119,8 +1123,9 @@ config_read()
 		linenum++;
 		s = line;
 
-		if (s[strlen(s) - 1] == '\n')
-			s[strlen(s) - 1] = '\0';
+		size_t slen = strlen(s);
+		if (slen > 0 && s[slen - 1] == '\n')
+			s[slen - 1] = '\0';
 
 		if ((p1 = strchr(s, ' '))) {
 			p1[0] = '\0';
@@ -2033,7 +2038,7 @@ add_domain_ip_pair(const char *args, trusted_domain_t which)
 	}
 
 	ip = ptrcopy;
-	if(ip == NULL || !(strlen(ip) >= 7 && strlen(ip) <= 15)) { // Basic IPv4 length check
+	if (ip == NULL || !is_valid_ip(ip)) {
 		debug(LOG_DEBUG, "illegal ip");
 		free(pt);
 		return;
@@ -2232,6 +2237,8 @@ __clear_mac_list(mac_choice_t which)
 	while (p != NULL) {
 		next = p->next;
 		if (p->mac) free(p->mac);
+		if (p->ip) free(p->ip);
+		if (p->serial) free(p->serial);
 		free(p);
 		p = next;
 	}
@@ -2388,6 +2395,12 @@ void free_trusted_mac_list(t_trusted_mac *list_head) {
         next = current->next;
         if (current->mac) {
             free(current->mac);
+        }
+        if (current->ip) {
+            free(current->ip);
+        }
+        if (current->serial) {
+            free(current->serial);
         }
         free(current);
         current = next;

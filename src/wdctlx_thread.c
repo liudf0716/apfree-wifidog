@@ -196,15 +196,12 @@ static void
 wdctl_client_event_cb(struct bufferevent *bev, short what, void *ctx)
 {
     if (what & BEV_EVENT_EOF) {
-        evutil_closesocket(bufferevent_getfd(bev));
         bufferevent_free(bev);
     } else if (what & BEV_EVENT_ERROR) {
         debug(LOG_WARNING, "wdctl client connection error: %s", evutil_socket_error_to_string(EVUTIL_SOCKET_ERROR()));
-        evutil_closesocket(bufferevent_getfd(bev));
         bufferevent_free(bev);
     } else if (what & BEV_EVENT_TIMEOUT) {
         debug(LOG_DEBUG, "wdctl client connection timeout");
-        evutil_closesocket(bufferevent_getfd(bev));
         bufferevent_free(bev);
     }
 }
@@ -332,14 +329,17 @@ wdctl_reset(struct bufferevent *fd, const char *arg)
         bufferevent_write(fd, "No", 2);   /* Error handling in fucntion sufficient. */
         return;
     }
+    t_client *copy = client_dup(node);
+    client_list_delete(node);
     UNLOCK_CLIENT_LIST();
 
     /* Immediately deny and remove the client locally, then save snapshot.
      * We avoid the async auth-server logout path here (ev_logout_client)
      * because wdctl reset should force immediate removal. */
-    fw_deny(node);
-    /* remove from client list and free */
-    client_list_delete(node);
+    if (copy) {
+        fw_deny(copy);
+        client_free_node(copy);
+    }
 
     /* Persist current client snapshot to disk */
     client_snapshot_save();
@@ -733,13 +733,15 @@ wdctl_add_auth_client(struct bufferevent *fd, const char *args)
         goto OUT;
     }
     client->is_online = 1;
-    if (fw_allow(client, FW_MARK_KNOWN) != 0) {
+    int fw_rc = fw_allow(client, FW_MARK_KNOWN);
+    UNLOCK_CLIENT_LIST();
+
+    if (fw_rc != 0) {
         debug(LOG_WARNING, "wdctl_add_auth_client: fw_allow failed for %s %s", ip, mac);
     } else {
         client_snapshot_save();
         debug(LOG_INFO, "wdctl_add_auth_client: client %s %s added, allowed and snapshot saved", ip, mac);
     }
-    UNLOCK_CLIENT_LIST();
     
 OUT:
     if (client_info) json_object_put(client_info);
@@ -864,10 +866,14 @@ wdctl_user_auth(struct bufferevent *fd, const char *json_value)
         const char *serial = json_object_get_string(serial_jo);
         const char *time_str = json_object_get_string(time_jo);
         const char *mac = json_object_get_string(mac_jo);
-        const char *nat = json_object_get_string(nat_jo);           
+        const char *nat = json_object_get_string(nat_jo);
+        if (!time_str || !mac || !nat) {
+            debug(LOG_ERR, "Null required field in user object");
+            continue;
+        }
 
         debug(LOG_DEBUG, "Parsed values - serial: %s, time: %s, mac: %s, nat: %s",
-              serial, time_str, mac, nat);
+              serial ? serial : "", time_str, mac, nat);
         uint32_t remaining_time = atoi(time_str);
         uint16_t anti_nat = atoi(nat);
         if (remaining_time == 0) {

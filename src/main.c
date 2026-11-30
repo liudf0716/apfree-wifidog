@@ -5,6 +5,7 @@
  */
 
 #include <stddef.h>
+#include <event2/thread.h>
 
 #include "gateway.h"
 
@@ -13,6 +14,7 @@ char *program_argv0 = NULL;
 int
 main(int argc, char **argv)
 {
+    evthread_use_pthreads();
     program_argv0 = argv[0];
     return gw_main(argc, argv);
 }

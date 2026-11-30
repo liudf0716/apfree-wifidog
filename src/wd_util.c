@@ -1700,18 +1700,14 @@ int
 execute_argv(char *const argv[], int quiet)
 {
     int pid, status, rc;
-    sighandler_t old_handler;
 
     if (!argv || !argv[0]) {
         return 1;
     }
 
-    old_handler = signal(SIGCHLD, SIG_DFL);
-
     pid = fork();
     if (pid < 0) {
         debug(LOG_ERR, "fork(): %s", strerror(errno));
-        signal(SIGCHLD, old_handler);
         return 1;
     }
     if (pid == 0) {
@@ -1725,8 +1721,6 @@ execute_argv(char *const argv[], int quiet)
     debug(LOG_DEBUG, "Waiting for PID %d to exit", pid);
     rc = waitpid(pid, &status, 0);
     debug(LOG_DEBUG, "Process PID %d exited", rc);
-
-    signal(SIGCHLD, old_handler);
 
     if (-1 == rc) {
         debug(LOG_ERR, "waitpid() failed (%s)", strerror(errno));
@@ -1745,8 +1739,6 @@ int
 execute(const char *cmd_line, int quiet)
 {
     int pid, status, rc;
-	sighandler_t old_handler;
- 
 
     const char *new_argv[4];
     new_argv[0] = WD_SHELL_PATH;
@@ -1754,12 +1746,9 @@ execute(const char *cmd_line, int quiet)
     new_argv[2] = cmd_line;
     new_argv[3] = NULL;
 
-   	old_handler = signal(SIGCHLD, SIG_DFL);	
-
     pid = fork();
     if (pid < 0) {
         debug(LOG_ERR, "fork(): %s", strerror(errno));
-        signal(SIGCHLD, old_handler);
         return 1;
     }
     if (pid == 0) {             /* for the child process:         */
@@ -1778,9 +1767,7 @@ execute(const char *cmd_line, int quiet)
     debug(LOG_DEBUG, "Waiting for PID %d to exit", pid);
     rc = waitpid(pid, &status, 0);
     debug(LOG_DEBUG, "Process PID %d exited", rc);
- 	
-	signal(SIGCHLD, old_handler);
-   
+
     if (-1 == rc) {
         debug(LOG_ERR, "waitpid() failed (%s)", strerror(errno));
         return 1; /* waitpid failed. */
@@ -1999,6 +1986,15 @@ ndp_get_mac(const char *dev_name, const char *i_ip, char *o_mac)
 	if (!dev_name || !i_ip || !o_mac)
 		return 0;
 
+	if (!is_valid_ip6(i_ip))
+		return 0;
+
+	for (const char *p = dev_name; *p; p++) {
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.'))
+			return 0;
+	}
+
 	snprintf(command, sizeof(command), "ip -6 neigh show %s dev %s", i_ip, dev_name);
 	fp = popen(command, "r");
 	if (!fp) {
@@ -2104,6 +2100,9 @@ get_ifname_by_address(const char *address,  char *ifname)
 		return 0;
 
 	int is_ipv6 = is_valid_ip6(address);
+	if (!is_ipv6 && !is_valid_ip(address))
+		return 0;
+
 	if (is_ipv6) {
 		snprintf(command, sizeof(command), "ip -6 route get %s | grep dev | awk '{print $6}'", address);
 	} else {
@@ -2327,21 +2326,26 @@ init_apfree_wifidog_cert()
 void
 get_client_name(t_client *client)
 {
-	char cmd[256] = {0};
-	FILE *f_dhcp = NULL;
+	if (!client || !client->ip)
+		return;
 
-	snprintf(cmd, 256, "cat /tmp/dhcp.leases |grep %s|cut -d' ' -f 4", client->ip);
+	FILE *f_dhcp = fopen("/tmp/dhcp.leases", "r");
+	if (!f_dhcp)
+		return;
 
-	debug(LOG_INFO, "get_client_name [%s]", cmd);
-	if((f_dhcp = popen(cmd, "r")) != NULL) {
-		char name[32] = {0};
-		if (fgets(name, 31,  f_dhcp)) {
-			trim_newline(name);
-			client->name = safe_strdup(name);
+	char line[512];
+	while (fgets(line, sizeof(line), f_dhcp)) {
+		unsigned long ts = 0;
+		char mac[64] = {0}, ip[64] = {0}, name[64] = {0};
+		if (sscanf(line, "%lu %63s %63s %63s", &ts, mac, ip, name) == 4) {
+			if (strcmp(ip, client->ip) == 0) {
+				client->name = safe_strdup(name);
+				debug(LOG_INFO, "get_client_name [%s]", name);
+				break;
+			}
 		}
-		pclose(f_dhcp);
-		debug(LOG_INFO, "get_client_name [%s]", name);
 	}
+	fclose(f_dhcp);
 }
 
 bool

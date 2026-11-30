@@ -91,7 +91,6 @@ typedef enum {
 #define DEFAULT_SVR_KEY_FILE "/etc/apfree.key"
 #define DEFAULT_WWW_PATH "/etc/www/"
 #define DEFAULT_TTL_VALUES	"64,128,255"
-#define DEFAULT_PRIVILEGED_OPS_SECRET "chawrt@2026"
 
 /** Firewall rulesets */
 #define FWRULESET_GLOBAL "global"

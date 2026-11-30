@@ -164,7 +164,9 @@ check_auth_server_available_cb(int errcode, struct evutil_addrinfo *res, void *p
 	if (errcode || !res) { 
 		debug (LOG_INFO, "dns query error : %s", evutil_gai_strerror(errcode));
 		mark_auth_offline();
+		LOCK_CONFIG();
 		mark_auth_server_bad(auth_server);
+		UNLOCK_CONFIG();
 		return;
 	}
 	debug(LOG_INFO, "auth server dns resolve success");
@@ -175,26 +177,32 @@ check_auth_server_available_cb(int errcode, struct evutil_addrinfo *res, void *p
 			char ip[INET_ADDRSTRLEN] = {0};
 			struct sockaddr_in *sin = (struct sockaddr_in*)addr->ai_addr;
 			evutil_inet_ntop(AF_INET, &sin->sin_addr, ip, INET_ADDRSTRLEN);
-			if (is_address_exist(ips_auth_server, ip, AF_INET)) {
-				continue;
+			LOCK_CONFIG();
+			int exists = is_address_exist(ips_auth_server, ip, AF_INET);
+			if (!exists) {
+				if (auth_server->last_ip) {
+					free(auth_server->last_ip);
+				}
+				auth_server->last_ip = safe_strdup(ip);
 			}
-			if (auth_server->last_ip) {
-				free(auth_server->last_ip);
-			}
-			auth_server->last_ip = safe_strdup(ip);
-			fw_set_authservers();
+			UNLOCK_CONFIG();
+			if (!exists)
+				fw_set_authservers();
 		} else if (addr->ai_family == PF_INET6) {
 			char ip[INET6_ADDRSTRLEN] = {0};
 			struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)addr->ai_addr;
 			evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, ip, INET6_ADDRSTRLEN);
-			if (is_address_exist(ips_auth_server, ip, AF_INET6)) {
-				continue;
+			LOCK_CONFIG();
+			int exists = is_address_exist(ips_auth_server, ip, AF_INET6);
+			if (!exists) {
+				if (auth_server->last_ip) {
+					free(auth_server->last_ip);
+				}
+				auth_server->last_ip = safe_strdup(ip);
 			}
-			if (auth_server->last_ip) {
-				free(auth_server->last_ip);
-			}
-			auth_server->last_ip = safe_strdup(ip);
-			fw_set_authservers();
+			UNLOCK_CONFIG();
+			if (!exists)
+				fw_set_authservers();
 		}
 	}
 
@@ -338,14 +346,32 @@ tls_process_loop () {
 		SSL *ssl = NULL;
         ssl_ctx = SSL_CTX_new(TLS_method());
         if (!ssl_ctx) termination_handler(0);
+        SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
+        SSL_CTX_set_default_verify_paths(ssl_ctx);
+        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
 
         ssl = SSL_new(ssl_ctx);
         if (!ssl) termination_handler(0);
 
-        // authserv_hostname is the hostname of the auth server, must be domain name
-        if (!SSL_set_tlsext_host_name(ssl, auth_server->authserv_hostname)) {
-            debug(LOG_ERR, "SSL_set_tlsext_host_name failed");
-            termination_handler(0);
+        // authserv_hostname is the hostname or IP of the auth server
+        {
+            struct in_addr addr4;
+            struct in6_addr addr6;
+            int is_ip = (inet_pton(AF_INET, auth_server->authserv_hostname, &addr4) == 1 ||
+                         inet_pton(AF_INET6, auth_server->authserv_hostname, &addr6) == 1);
+            if (!is_ip) {
+                if (!SSL_set_tlsext_host_name(ssl, auth_server->authserv_hostname) ||
+                    SSL_set1_host(ssl, auth_server->authserv_hostname) != 1) {
+                    debug(LOG_ERR, "SSL hostname setup failed");
+                    termination_handler(0);
+                }
+            } else {
+                X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+                if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, auth_server->authserv_hostname) != 1) {
+                    debug(LOG_ERR, "SSL IP verify setup failed");
+                    termination_handler(0);
+                }
+            }
         }
     
 		struct wd_request_context *request_ctx = wd_request_context_new(

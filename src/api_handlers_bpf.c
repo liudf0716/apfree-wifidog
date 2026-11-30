@@ -403,7 +403,7 @@ static int aw_bpf_lookup_stats_agg_percpu(int map_fd, const void *key, struct tr
     return 0;
 }
 
-static int aw_bpf_update_rate_limits_percpu(int map_fd, const void *key, uint32_t downrate, uint32_t uprate, bool create_if_missing)
+static int aw_bpf_update_rate_limits_percpu(int map_fd, const void *key, uint64_t downrate, uint64_t uprate, bool create_if_missing)
 {
     int ncpus = aw_bpf_get_possible_cpus_cached();
 
@@ -431,7 +431,7 @@ static int aw_bpf_update_rate_limits_percpu(int map_fd, const void *key, uint32_
     return ret;
 }
 
-static bool aw_bpf_get_global_qos_config(uint32_t *downrate, uint32_t *uprate)
+static bool aw_bpf_get_global_qos_config(uint64_t *downrate, uint64_t *uprate)
 {
     struct uci_context *ctx;
     struct uci_package *pkg = NULL;
@@ -781,13 +781,17 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
         json_object *j_uprate_exist = json_object_object_get(j_req, "uprate");
         
         if (j_downrate_exist && j_uprate_exist) {
-            uint32_t new_downrate = (uint32_t)json_object_get_int64(j_downrate_exist);
-            uint32_t new_uprate = (uint32_t)json_object_get_int64(j_uprate_exist);
-            
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, new_downrate, new_uprate, false) < 0) {
-                debug(LOG_WARNING, "Failed to update rate limits for existing entry");
-            } else {
-                debug(LOG_DEBUG, "Updated existing entry rate limits: downrate=%u, uprate=%u", new_downrate, new_uprate);
+            long long dl = json_object_get_int64(j_downrate_exist);
+            long long ul = json_object_get_int64(j_uprate_exist);
+            if (is_valid_bitrate_long(dl) && is_valid_bitrate_long(ul)) {
+                uint64_t new_downrate = (uint64_t)dl;
+                uint64_t new_uprate = (uint64_t)ul;
+                if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, new_downrate, new_uprate, false) < 0) {
+                    debug(LOG_WARNING, "Failed to update rate limits for existing entry");
+                } else {
+                    debug(LOG_DEBUG, "Updated existing entry rate limits: downrate=%llu, uprate=%llu",
+                          (unsigned long long)new_downrate, (unsigned long long)new_uprate);
+                }
             }
         }
         
@@ -804,21 +808,31 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
     }
 
     // 优先使用请求中的限速值，否则使用全局默认配置
-    uint32_t downrate = 0;
-    uint32_t uprate = 0;
+    uint64_t downrate = 0;
+    uint64_t uprate = 0;
     
     json_object *j_downrate = json_object_object_get(j_req, "downrate");
     json_object *j_uprate = json_object_object_get(j_req, "uprate");
     
     if (j_downrate && j_uprate) {
-        // 使用请求中指定的限速值
-        downrate = (uint32_t)json_object_get_int64(j_downrate);
-        uprate = (uint32_t)json_object_get_int64(j_uprate);
-        debug(LOG_DEBUG, "Using request rate limits: downrate=%u, uprate=%u", downrate, uprate);
+        long long dl = json_object_get_int64(j_downrate);
+        long long ul = json_object_get_int64(j_uprate);
+        if (!is_valid_bitrate_long(dl) || !is_valid_bitrate_long(ul)) {
+            close(map_fd);
+            api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
+            send_json_response(transport, j_response);
+            json_object_put(j_response);
+            return;
+        }
+        downrate = (uint64_t)dl;
+        uprate = (uint64_t)ul;
+        debug(LOG_DEBUG, "Using request rate limits: downrate=%llu, uprate=%llu",
+              (unsigned long long)downrate, (unsigned long long)uprate);
     } else {
         // 使用全局默认配置
         aw_bpf_get_global_qos_config(&downrate, &uprate);
-        debug(LOG_DEBUG, "Using global default rate limits: downrate=%u, uprate=%u", downrate, uprate);
+        debug(LOG_DEBUG, "Using global default rate limits: downrate=%llu, uprate=%llu",
+              (unsigned long long)downrate, (unsigned long long)uprate);
     }
 
     if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, downrate, uprate, true) < 0) {
@@ -1256,7 +1270,7 @@ void handle_bpf_update_request(json_object *j_req, api_transport_context_t *tran
         return;
     }
 
-    if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, (uint32_t)down, (uint32_t)up, false) < 0) {
+    if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, (uint64_t)down, (uint64_t)up, false) < 0) {
         close(map_fd);
         api_response_set_error(j_response, 3001, "Failed to update BPF entry");
         send_json_response(transport, j_response);
@@ -1326,7 +1340,7 @@ void handle_bpf_update_all_request(json_object *j_req, api_transport_context_t *
                 break;
             if (count > AW_BPF_MAX_ITER_ENTRIES)
                 break;
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint32_t)down, (uint32_t)up, false) < 0) {
+            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint64_t)down, (uint64_t)up, false) < 0) {
                 success = false;
                 break;
             }
@@ -1345,7 +1359,7 @@ void handle_bpf_update_all_request(json_object *j_req, api_transport_context_t *
                 break;
             if (count > AW_BPF_MAX_ITER_ENTRIES)
                 break;
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint32_t)down, (uint32_t)up, false) < 0) {
+            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint64_t)down, (uint64_t)up, false) < 0) {
                 success = false;
                 break;
             }
@@ -1363,7 +1377,7 @@ void handle_bpf_update_all_request(json_object *j_req, api_transport_context_t *
                 break;
             if (count > AW_BPF_MAX_ITER_ENTRIES)
                 break;
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint32_t)down, (uint32_t)up, false) < 0) {
+            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint64_t)down, (uint64_t)up, false) < 0) {
                 success = false;
                 break;
             }

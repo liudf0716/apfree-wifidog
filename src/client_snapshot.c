@@ -110,12 +110,12 @@ int client_snapshot_save(void)
     while (client) {
         if (!client->gw_setting || !client->gw_setting->gw_id || !client->gw_setting->gw_channel
             || client->gw_setting->gw_id[0] == '\0' || client->gw_setting->gw_channel[0] == '\0') {
-            UNLOCK_CLIENT_LIST();
-            json_object_put(root);
             debug(LOG_ERR,
                 "Fatal: online client %s (%s) missing required gw_id/gw_channel; aborting snapshot save",
                 client->mac ? client->mac : "N/A",
                 client->ip ? client->ip : "N/A");
+            UNLOCK_CLIENT_LIST();
+            json_object_put(root);
             return -1;
         }
 
@@ -212,14 +212,19 @@ int __client_snapshot_load(void)
 
     fseek(fp, 0, SEEK_END);
     long size = ftell(fp);
+    if (size < 0 || size > 16 * 1024 * 1024) {
+        debug(LOG_ERR, "Invalid snapshot file size: %ld", size);
+        fclose(fp);
+        return -1;
+    }
     fseek(fp, 0, SEEK_SET);
 
-    char *buffer = malloc(size + 1);
+    char *buffer = malloc((size_t)size + 1);
     if (!buffer) {
         fclose(fp);
         return -1;
     }
-    if (fread(buffer, 1, size, fp) != size) {
+    if (fread(buffer, 1, (size_t)size, fp) != (size_t)size) {
         debug(LOG_ERR, "Failed to read snapshot file");
         fclose(fp);
         free(buffer);

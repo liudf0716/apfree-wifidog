@@ -553,8 +553,11 @@ ws_receive(struct bufferevent *bev, unsigned char *data, const size_t data_len)
 		payload_len = ntohll(*(uint64_t*)(data + 2));
 	}
 
-	// Validate total message length
-	if (header_len + payload_len > data_len) {
+	// Validate total message length without 64-bit wraparound
+	if (header_len > data_len || payload_len > (uint64_t)(data_len - header_len)) {
+		return;
+	}
+	if ((opcode & 0x08) && payload_len > 125) {
 		return;
 	}
 
@@ -782,13 +785,21 @@ ws_heartbeat_cb(evutil_socket_t fd, short event, void *arg)
 	}
 }
 
+static pthread_mutex_t ws_state_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int
 ws_publish_text(const char *payload)
 {
-	if (!payload || !ws_state.upgraded || !ws_state.current_bev) {
+	if (!payload) {
+		return -1;
+	}
+	pthread_mutex_lock(&ws_state_lock);
+	if (!ws_state.upgraded || !ws_state.current_bev) {
+		pthread_mutex_unlock(&ws_state_lock);
 		return -1;
 	}
 	ws_send(bufferevent_get_output(ws_state.current_bev), payload, strlen(payload), TEXT_FRAME);
+	pthread_mutex_unlock(&ws_state_lock);
 	return 0;
 }
 
@@ -823,41 +834,41 @@ ws_control_cb(evutil_socket_t fd, short events, void *arg)
 static void 
 ws_read_cb(struct bufferevent *b_ws, void *ctx)
 {
+	(void)ctx;
 	struct evbuffer *input = bufferevent_get_input(b_ws);
-	unsigned char data[1024] = {0};
-	size_t total_len = 0;
-
-	// Read all available data from input buffer
-	size_t chunk_len;
-	while ((chunk_len = evbuffer_get_length(input)) > 0) {
-		if (total_len + chunk_len >= sizeof(data)) {
-			debug(LOG_ERR, "Input buffer overflow");
-			return;
-		}
-		evbuffer_remove(input, data + total_len, chunk_len);
-		total_len += chunk_len;
-	}
 
 	// Handle HTTP upgrade handshake
 	if (!ws_state.upgraded) {
-		// Wait for complete HTTP response
-		if (!strstr((const char*)data, "\r\n\r\n")) {
-			debug(LOG_DEBUG, "Incomplete HTTP response");
+		struct evbuffer_ptr eoh = evbuffer_search(input, "\r\n\r\n", 4, NULL);
+		if (eoh.pos < 0) {
+			if (evbuffer_get_length(input) > 4096) {
+				debug(LOG_ERR, "WebSocket handshake response too large");
+				cleanup_ws_connection();
+				schedule_reconnect(2);
+			}
 			return;
 		}
+		size_t hdr_len = (size_t)eoh.pos + 4;
+		char *hdr = malloc(hdr_len + 1);
+		if (!hdr) return;
+		evbuffer_remove(input, hdr, hdr_len);
+		hdr[hdr_len] = '\0';
 
 		// Verify upgrade response
-		if (strncmp((const char*)data, "HTTP/1.1 101", strlen("HTTP/1.1 101")) != 0 
-			|| !strstr((const char*)data, WS_ACCEPT)) {
+		if (strncmp(hdr, "HTTP/1.1 101", strlen("HTTP/1.1 101")) != 0 
+			|| !strstr(hdr, WS_ACCEPT)) {
 			debug(LOG_ERR, "Invalid WebSocket upgrade response");
-			/* Handshake failed: close current connection and retry later. */
+			free(hdr);
 			cleanup_ws_connection();
 			schedule_reconnect(2);
 			return;
 		}
+		free(hdr);
 
 		debug(LOG_DEBUG, "WebSocket upgrade successful");
+		pthread_mutex_lock(&ws_state_lock);
 		ws_state.upgraded = true;
+		pthread_mutex_unlock(&ws_state_lock);
 
 		// Mark auth server as online when WebSocket connection is established
 		mark_auth_online();
@@ -871,11 +882,46 @@ ws_read_cb(struct bufferevent *b_ws, void *ctx)
 
 		// Start heartbeat timer
 		start_ws_heartbeat(b_ws);
-		return;
 	}
 
-	// Process WebSocket frames after upgrade
-	ws_receive(b_ws, data, total_len);
+	// Process all complete WebSocket frames in input buffer
+	while (ws_state.upgraded && ws_state.current_bev == b_ws && evbuffer_get_length(input) >= 2) {
+		uint8_t hdr[14];
+		size_t avail = evbuffer_get_length(input);
+		evbuffer_copyout(input, hdr, avail < 14 ? avail : 14);
+
+		bool masked = !!(hdr[1] & 0x80);
+		uint64_t plen = hdr[1] & 0x7F;
+		size_t hlen = 2 + (masked ? 4 : 0);
+
+		if (plen == 126) {
+			if (avail < hlen + 2) break;
+			plen = ntohs(*(uint16_t *)(hdr + 2));
+			hlen += 2;
+		} else if (plen == 127) {
+			if (avail < hlen + 8) break;
+			plen = ntohll(*(uint64_t *)(hdr + 2));
+			hlen += 8;
+		}
+
+		if (plen > 1024 * 1024) {
+			debug(LOG_ERR, "WebSocket frame too large: %llu bytes", (unsigned long long)plen);
+			cleanup_ws_connection();
+			schedule_reconnect(3);
+			return;
+		}
+
+		if (avail < hlen + (size_t)plen) {
+			break;
+		}
+
+		size_t total = hlen + (size_t)plen;
+		unsigned char *frame = malloc(total);
+		if (!frame) return;
+		evbuffer_remove(input, frame, total);
+		ws_receive(b_ws, frame, total);
+		free(frame);
+	}
 }
 
 /**
@@ -920,11 +966,25 @@ create_ws_bufferevent(void)
 			return NULL;
 		}
 
-		// Set SNI and verify it succeeds
-		if (!SSL_set_tlsext_host_name(ssl, ws_server->hostname)) {
-			debug(LOG_ERR, "SSL_set_tlsext_host_name failed in create_ws_bufferevent for hostname %s", ws_server->hostname);
-			SSL_free(ssl);
-			return NULL;
+		// Set SNI / hostname or IP SAN verification
+		struct in_addr addr4;
+		struct in6_addr addr6;
+		int is_ip = (inet_pton(AF_INET, ws_server->hostname, &addr4) == 1 ||
+			     inet_pton(AF_INET6, ws_server->hostname, &addr6) == 1);
+		if (!is_ip) {
+			if (!SSL_set_tlsext_host_name(ssl, ws_server->hostname) ||
+			    SSL_set1_host(ssl, ws_server->hostname) != 1) {
+				debug(LOG_ERR, "SSL hostname setup failed in create_ws_bufferevent for %s", ws_server->hostname);
+				SSL_free(ssl);
+				return NULL;
+			}
+		} else {
+			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+			if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, ws_server->hostname) != 1) {
+				debug(LOG_ERR, "SSL IP verify setup failed in create_ws_bufferevent for %s", ws_server->hostname);
+				SSL_free(ssl);
+				return NULL;
+			}
 		}
 		
 		// Create SSL bufferevent
@@ -1057,7 +1117,8 @@ cleanup_ws_connection(void)
 	// and processes reconnect requests. It must persist across connection
 	// lifecycles. It is only freed during final thread shutdown.
 
-	// Reset connection state
+	// Reset connection state & free bufferevent under ws_state_lock
+	pthread_mutex_lock(&ws_state_lock);
 	ws_state.upgraded = false;
 
 	// Free the bufferevent - this will automatically free any associated SSL object
@@ -1065,6 +1126,7 @@ cleanup_ws_connection(void)
 		bufferevent_free(ws_state.current_bev); // This will close the socket fd and free SSL
 		ws_state.current_bev = NULL;
 	}
+	pthread_mutex_unlock(&ws_state_lock);
 }
 
 /**
@@ -1164,6 +1226,9 @@ setup_ssl(const char *hostname) // hostname parameter is no longer strictly need
 		debug(LOG_ERR, "SSL_CTX_new() failed");
 		return -1;
 	}
+	SSL_CTX_set_min_proto_version(ssl_state.ctx, TLS1_2_VERSION);
+	SSL_CTX_set_default_verify_paths(ssl_state.ctx);
+	SSL_CTX_set_verify(ssl_state.ctx, SSL_VERIFY_PEER, NULL);
 
 	// The SSL object (ssl_state.ssl) will be created per connection in create_ws_bufferevent.
 	// The SSL_set_tlsext_host_name() will also be called there.

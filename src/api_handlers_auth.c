@@ -1230,8 +1230,9 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
     json_object_object_add(j_data, "auth_server", j_auth);
 
     if (gw_settings) {
+        LOCK_CONFIG();
         json_object *j_gws = json_object_new_array();
-        t_gateway_setting *g = gw_settings;
+        t_gateway_setting *g = config_get_config()->gateway_settings;
         while (g) {
             json_object *j_gw = json_object_new_object();
             json_object_object_add(j_gw, "interface", json_object_new_string(g->gw_interface ? g->gw_interface : "N/A"));
@@ -1242,6 +1243,7 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
             json_object_array_add(j_gws, j_gw);
             g = g->next;
         }
+        UNLOCK_CONFIG();
         json_object_object_add(j_data, "gateway_settings", j_gws);
     }
 
@@ -1263,10 +1265,13 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
     json_object_object_add(j_data, "firewall_status", j_fw);
 
     if (mqtt_server) {
+        LOCK_CONFIG();
+        t_mqtt_server *ms = config_get_config()->mqtt_server;
         json_object *j_mqtt = json_object_new_object();
-        json_object_object_add(j_mqtt, "host", json_object_new_string(mqtt_server->hostname ? mqtt_server->hostname : "N/A"));
-        json_object_object_add(j_mqtt, "port", json_object_new_int(mqtt_server->port));
-        json_object_object_add(j_mqtt, "username", json_object_new_string(mqtt_server->username ? mqtt_server->username : "N/A"));
+        json_object_object_add(j_mqtt, "host", json_object_new_string((ms && ms->hostname) ? ms->hostname : "N/A"));
+        json_object_object_add(j_mqtt, "port", json_object_new_int(ms ? ms->port : 0));
+        json_object_object_add(j_mqtt, "username", json_object_new_string((ms && ms->username) ? ms->username : "N/A"));
+        UNLOCK_CONFIG();
         json_object_object_add(j_mqtt, "connected", json_object_new_boolean(mqtt_is_connected()));
         json_object_object_add(j_data, "mqtt_server", j_mqtt);
     }
@@ -1348,6 +1353,7 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
         return;
     }
 
+    LOCK_CONFIG();
     t_device_info *device_info = get_device_info();
     if (!device_info) {
         device_info = safe_malloc(sizeof(t_device_info));
@@ -1416,6 +1422,7 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
             debug(LOG_WARNING, "Invalid location_id format");
         }
     }
+    UNLOCK_CONFIG();
 
     api_response_set_success(j_response, "Device info updated successfully");
     send_json_response(transport, j_response);
@@ -1595,10 +1602,13 @@ void handle_get_trusted_domains_request(json_object *j_req, api_transport_contex
     json_object *j_data = api_response_get_data(j_response);
     json_object *j_domains = json_object_new_array();
 
+    LOCK_DOMAIN();
     t_domain_trusted *trusted_domains = get_trusted_domains();
     for (t_domain_trusted *d = trusted_domains; d; d = d->next) {
-        json_object_array_add(j_domains, json_object_new_string(d->domain));
+        if (d->domain)
+            json_object_array_add(j_domains, json_object_new_string(d->domain));
     }
+    UNLOCK_DOMAIN();
 
     if (j_data) {
         json_object_object_add(j_data, "domains", j_domains);
@@ -1642,10 +1652,13 @@ void handle_get_trusted_wildcard_domains_request(json_object *j_req, api_transpo
     json_object *j_data = api_response_get_data(j_response);
     json_object *j_domains = json_object_new_array();
 
+    LOCK_DOMAIN();
     t_domain_trusted *trusted_domains = get_trusted_wildcard_domains();
     for (t_domain_trusted *d = trusted_domains; d; d = d->next) {
-        json_object_array_add(j_domains, json_object_new_string(d->domain));
+        if (d->domain)
+            json_object_array_add(j_domains, json_object_new_string(d->domain));
     }
+    UNLOCK_DOMAIN();
 
     if (j_data) {
         json_object_object_add(j_data, "domains", j_domains);
@@ -1714,51 +1727,46 @@ void handle_get_trusted_mac_request(json_object *j_req, api_transport_context_t 
     json_object_put(j_response);
 }
 
+static void sync_mac_array_to_uci(json_object *j_macs, const char *uci_option, void (*apply_fn)(const char *))
+{
+    int len = json_object_array_length(j_macs);
+    if (len <= 0) return;
+
+    size_t buf_len = (size_t)len * 18 + 16;
+    char *buf = calloc(1, buf_len);
+    if (!buf) return;
+
+    char *p = buf;
+    for (int i = 0; i < len; i++) {
+        json_object *j_mac = json_object_array_get_idx(j_macs, i);
+        if (!json_object_is_type(j_mac, json_type_string)) continue;
+        const char *mac = json_object_get_string(j_mac);
+        if (!mac || !is_valid_mac(mac)) continue;
+
+        size_t used = (size_t)(p - buf);
+        size_t mlen = strlen(mac);
+        if (used + (p != buf ? 1 : 0) + mlen + 1 > buf_len) break;
+
+        uci_add_list_value("wifidogx", "common", uci_option, mac);
+        if (p != buf) { *p++ = ','; used++; }
+        int n = snprintf(p, buf_len - used, "%s", mac);
+        if (n > 0) p += n;
+    }
+    if (buf[0] != '\0' && apply_fn) apply_fn(buf);
+    free(buf);
+}
+
 void handle_sync_trusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("sync_trusted_mac_response");
 
     clear_trusted_maclist();
-    uci_del_list_option("wifidogx", "common", "trustd_macs");
+    uci_del_list_option("wifidogx", "common", "trusted_macs");
 
     json_object *j_macs = NULL;
     if (json_object_object_get_ex(j_req, "macs", &j_macs) && json_object_is_type(j_macs, json_type_array)) {
-        int len = json_object_array_length(j_macs);
-        size_t buf_len = len * 18 + 16;
-        char *buf = calloc(1, buf_len);
-        if (buf) {
-            char *p = buf;
-            for (int i = 0; i < len; i++) {
-                json_object *j_mac = json_object_array_get_idx(j_macs, i);
-                if (!json_object_is_type(j_mac, json_type_string)) continue;
-                const char *mac = json_object_get_string(j_mac);
-                if (!mac) continue;
-                uci_add_list_value("wifidogx", "common", "trustd_macs", mac);
-                if (p != buf) { *p++ = ','; }
-                strncpy(p, mac, buf_len - (p - buf) - 1);
-                p += strlen(p);
-            }
-            if (strlen(buf) > 0) add_trusted_maclist(buf);
-            free(buf);
-        }
+        sync_mac_array_to_uci(j_macs, "trusted_macs", add_trusted_maclist);
     } else if (json_object_object_get_ex(j_req, "values", &j_macs) && json_object_is_type(j_macs, json_type_array)) {
-        int len = json_object_array_length(j_macs);
-        size_t buf_len = len * 18 + 16;
-        char *buf = calloc(1, buf_len);
-        if (buf) {
-            char *p = buf;
-            for (int i = 0; i < len; i++) {
-                json_object *j_mac = json_object_array_get_idx(j_macs, i);
-                if (!json_object_is_type(j_mac, json_type_string)) continue;
-                const char *mac = json_object_get_string(j_mac);
-                if (!mac) continue;
-                uci_add_list_value("wifidogx", "common", "trustd_macs", mac);
-                if (p != buf) { *p++ = ','; }
-                strncpy(p, mac, buf_len - (p - buf) - 1);
-                p += strlen(p);
-            }
-            if (strlen(buf) > 0) add_trusted_maclist(buf);
-            free(buf);
-        }
+        sync_mac_array_to_uci(j_macs, "trusted_macs", add_trusted_maclist);
     }
 
     api_response_set_success(j_response, "Trusted MACs synchronized successfully");
@@ -1799,24 +1807,7 @@ void handle_sync_untrusted_mac_request(json_object *j_req, api_transport_context
 
     json_object *j_macs = NULL;
     if (json_object_object_get_ex(j_req, "macs", &j_macs) && json_object_is_type(j_macs, json_type_array)) {
-        int len = json_object_array_length(j_macs);
-        size_t buf_len = len * 18 + 16;
-        char *buf = calloc(1, buf_len);
-        if (buf) {
-            char *p = buf;
-            for (int i = 0; i < len; i++) {
-                json_object *j_mac = json_object_array_get_idx(j_macs, i);
-                if (!json_object_is_type(j_mac, json_type_string)) continue;
-                const char *mac = json_object_get_string(j_mac);
-                if (!mac) continue;
-                uci_add_list_value("wifidogx", "common", "untrust_macs", mac);
-                if (p != buf) { *p++ = ','; }
-                strncpy(p, mac, buf_len - (p - buf) - 1);
-                p += strlen(p);
-            }
-            if (strlen(buf) > 0) parse_untrusted_mac_list(buf);
-            free(buf);
-        }
+        sync_mac_array_to_uci(j_macs, "untrust_macs", parse_untrusted_mac_list);
     }
 
     api_response_set_success(j_response, "Untrusted MACs synchronized successfully");

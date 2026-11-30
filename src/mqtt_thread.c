@@ -85,6 +85,7 @@ send_mqtt_error_response(struct mosquitto *mosq, json_object *req_id, int res_id
 	}
 
 	send_json_response(transport, j_response);
+	json_object_put(j_response);
 	destroy_transport_context(transport);
 }
 
@@ -119,8 +120,8 @@ process_mqtt_request(struct mosquitto *mosq, const char *data, s_config *config)
 	transport = create_mqtt_transport_context(mosq, jo_req_id);
 	if (!transport) {
 		debug(LOG_ERR, "Failed to create MQTT transport context");
-		json_object_put(json_request);
 		send_mqtt_error_response(mosq, jo_req_id, 500, "Internal error", NULL);
+		json_object_put(json_request);
 		return;
 	}
 
@@ -324,8 +325,7 @@ void thread_mqtt(void *arg)
 			return;
 		}
 
-		/* Keep existing behavior: skip cert verification by default. */
-		int insecure_rc = mosquitto_tls_insecure_set(mosq, true);
+		int insecure_rc = mosquitto_tls_insecure_set(mosq, false);
 		if (insecure_rc != MOSQ_ERR_SUCCESS) {
 			debug(LOG_WARNING, "mosquitto_tls_insecure_set failed: rc=%d (%s)", insecure_rc, mosquitto_strerror(insecure_rc));
 		}

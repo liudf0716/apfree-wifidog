@@ -127,7 +127,11 @@ api_dispatch_request(const char *op_name, json_object *json_req, api_transport_c
 		if (strcmp(op_name, route->name) == 0) {
 			if (route->acl == API_ACL_PRIVILEGED) {
 				const s_config *cfg = config_get_config();
-				if (!cfg || !cfg->enable_privileged_ops) {
+				int priv_enabled = 0;
+				LOCK_CONFIG();
+				priv_enabled = (cfg && cfg->enable_privileged_ops);
+				UNLOCK_CONFIG();
+				if (!priv_enabled) {
 					debug(LOG_WARNING, "Privileged op '%s' rejected (EnablePrivilegedOps is off)", op_name);
 					if (transport) {
 						json_object *j_response = api_response_new("acl_denied");
@@ -428,10 +432,8 @@ json_object *api_generate_req_id(void)
 int run_command_capture(const char *cmd, char **out_str, int *exit_status)
 {
     if (!cmd) return -1;
-    void (*old_handler)(int) = signal(SIGCHLD, SIG_DFL);
     FILE *fp = popen(cmd, "r");
     if (!fp) {
-        signal(SIGCHLD, old_handler);
         debug(LOG_ERR, "run_command_capture: popen failed for '%s'", cmd);
         return -1;
     }
@@ -445,7 +447,6 @@ int run_command_capture(const char *cmd, char **out_str, int *exit_status)
         if (!newb) {
             free(buf);
             pclose(fp);
-            signal(SIGCHLD, old_handler);
             debug(LOG_ERR, "run_command_capture: memory allocation failed");
             return -1;
         }
@@ -456,11 +457,8 @@ int run_command_capture(const char *cmd, char **out_str, int *exit_status)
     }
 
     int rc = pclose(fp);
-    signal(SIGCHLD, old_handler);
 
-    if (rc < 0 && errno == ECHILD) {
-        rc = 0;
-    } else if (rc > 0 && WIFEXITED(rc)) {
+    if (rc > 0 && WIFEXITED(rc)) {
         rc = WEXITSTATUS(rc);
     }
 

@@ -145,8 +145,9 @@ static int domain_to_wire_key(const char *domain, char *key, size_t keylen)
 }
 
 static int captive_map_fd = -1;
+static pthread_mutex_t captive_map_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int get_captive_map_fd(void)
+static int get_captive_map_fd_locked(void)
 {
 	if (captive_map_fd < 0)
 		captive_map_fd = open_captive_map();
@@ -158,11 +159,6 @@ static int get_captive_map_fd(void)
 static int captive_domain_map_update(const char *domain, const char *ip,
 				     uint8_t learned, uint64_t flags)
 {
-	int fd = get_captive_map_fd();
-
-	if (fd < 0)
-		return -1;
-
 	struct in_addr addr;
 
 	if (inet_pton(AF_INET, ip, &addr) != 1)
@@ -177,16 +173,28 @@ static int captive_domain_map_update(const char *domain, const char *ip,
 	val.ip = addr.s_addr;
 	val.learned = learned;
 
+	pthread_mutex_lock(&captive_map_lock);
+	int fd = get_captive_map_fd_locked();
+	if (fd < 0) {
+		pthread_mutex_unlock(&captive_map_lock);
+		return -1;
+	}
+
 	int ret = bpf_map_update_elem(fd, key, &val, flags);
 	if (ret < 0 && errno == EBADF) {
 		/* stale fd after aw-bpf reload recreated the map */
-		close(fd);
-		captive_map_fd = -1;
-		fd = get_captive_map_fd();
-		if (fd < 0)
+		if (captive_map_fd == fd) {
+			close(fd);
+			captive_map_fd = -1;
+		}
+		fd = get_captive_map_fd_locked();
+		if (fd < 0) {
+			pthread_mutex_unlock(&captive_map_lock);
 			return -1;
+		}
 		ret = bpf_map_update_elem(fd, key, &val, flags);
 	}
+	pthread_mutex_unlock(&captive_map_lock);
 	return ret;
 }
 #endif
@@ -218,16 +226,16 @@ int captive_domain_map_learn(const char *domain, const char *ip)
 int captive_domain_map_is_learned(const char *domain)
 {
 #ifdef HAVE_LIBBPF
-	int fd = get_captive_map_fd();
-	if (fd < 0)
-		return 0;
-
 	char key[CAPTIVE_DOMAIN_KEY_LEN];
 	if (domain_to_wire_key(domain, key, sizeof(key)))
 		return 0;
 
 	struct captive_domain_value val;
-	if (bpf_map_lookup_elem(fd, key, &val) == 0)
+	pthread_mutex_lock(&captive_map_lock);
+	int fd = get_captive_map_fd_locked();
+	int found = (fd >= 0 && bpf_map_lookup_elem(fd, key, &val) == 0);
+	pthread_mutex_unlock(&captive_map_lock);
+	if (found)
 		return val.learned;
 #else
 	(void)domain;

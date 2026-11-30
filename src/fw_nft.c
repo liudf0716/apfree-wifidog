@@ -325,26 +325,19 @@ replace_str(const char *content, const char *old_str, const char *new_str,
     const char *p = strstr(content, old_str); 
     if (p == NULL) {
         // No match found - copy original string
-        strncpy(out, content, out_len);
+        snprintf(out, (size_t)out_len, "%s", content);
         return;
     }
 
     // Calculate prefix length before replacement point
-    size_t prefix_len = p - content;
+    size_t prefix_len = (size_t)(p - content);
     if (prefix_len >= (size_t)out_len) {
-        return; // Output buffer too small
+        snprintf(out, (size_t)out_len, "%.*s", out_len - 1, content);
+        return;
     }
 
-    // Copy prefix
-    memcpy(out, content, prefix_len);
-    out[prefix_len] = '\0';
-
-    // Append replacement string
-    strncat(out, new_str, out_len - prefix_len - 1);
-
-    // Append remainder of original string after old_str
-    size_t remaining = out_len - prefix_len - strlen(new_str) - 1;
-    strncat(out, p + strlen(old_str), remaining);
+    snprintf(out, (size_t)out_len, "%.*s%s%s",
+             (int)prefix_len, content, new_str, p + strlen(old_str));
 }
 
 /**
@@ -463,13 +456,11 @@ nftables_exec_script(const char *nft_cmd)
 		return 1;
 	}
 
-	old_handler = signal(SIGCHLD, SIG_DFL);
 	pid = fork();
 	if (pid < 0) {
 		debug(LOG_ERR, "nft fork() failed: %s", strerror(errno));
 		close(pipefd[0]);
 		close(pipefd[1]);
-		signal(SIGCHLD, old_handler);
 		return 1;
 	}
 
@@ -493,13 +484,11 @@ nftables_exec_script(const char *nft_cmd)
 		debug(LOG_ERR, "nft write failed: %s", strerror(errno));
 		close(pipefd[1]);
 		waitpid(pid, NULL, 0);
-		signal(SIGCHLD, old_handler);
 		return 1;
 	}
 	close(pipefd[1]);
 
 	rc = waitpid(pid, &status, 0);
-	signal(SIGCHLD, old_handler);
 	if (rc < 0) {
 		debug(LOG_ERR, "nft waitpid() failed: %s", strerror(errno));
 		return 1;
@@ -993,9 +982,6 @@ nft_fw_reload_trusted_maclist()
 {
     NFT_WIFIDOGX_BYPASS_MODE_RETURN(0);
 
-    s_config *config = config_get_config();
-    t_trusted_mac *mac_list = config->trustedmaclist;
-    
     // Open temporary file
     FILE *fp = fopen(NFT_WIFIDOGX_TRUST_CLIENTS, "w");
     if (fp == NULL) {
@@ -1008,6 +994,9 @@ nft_fw_reload_trusted_maclist()
     fprintf(fp, "flush set inet wifidogx set_wifidogx_trust_clients_out\n");
     
     // Add rules for each trusted MAC
+    LOCK_CONFIG();
+    s_config *config = config_get_config();
+    t_trusted_mac *mac_list = config->trustedmaclist;
     while (mac_list != NULL) {
         if (mac_list->remaining_time == 0) {
             fprintf(fp, "add element inet wifidogx set_wifidogx_trust_clients_out { %s }\n", 
@@ -1018,6 +1007,7 @@ nft_fw_reload_trusted_maclist()
         }
         mac_list = mac_list->next;
     }
+    UNLOCK_CONFIG();
 
     fclose(fp);
 
@@ -1618,7 +1608,12 @@ __nft_fw_set_user_domains_trusted()
     for (domain_trusted = config->domains_trusted; domain_trusted != NULL; domain_trusted = domain_trusted->next) {
         t_ip_trusted *ip_trusted = NULL;
         for(ip_trusted = domain_trusted->ips_trusted; ip_trusted != NULL; ip_trusted = ip_trusted->next) {
-            nftables_do_command("add element inet wifidogx set_wifidogx_trust_domains { %s }", ip_trusted->ip);
+            if (ip_trusted->ip[0] == '\0') continue;
+            if (ip_trusted->ip_type == IP_TYPE_IPV6 && is_valid_ip6(ip_trusted->ip)) {
+                nftables_do_command("add element inet wifidogx set_wifidogx_trust_domains_v6 { %s }", ip_trusted->ip);
+            } else if (is_valid_ip(ip_trusted->ip)) {
+                nftables_do_command("add element inet wifidogx set_wifidogx_trust_domains { %s }", ip_trusted->ip);
+            }
         }
     }
 }
@@ -2112,15 +2107,20 @@ nft_fw_init()
 	generate_nft_wifidogx_init_script();
 	nft_do_init_script_command();
     nft_set_ext_interface();
+    LOCK_CONFIG();
     __nft_add_gw();
     __nft_fw_set_authservers();
     __nft_fw_set_trusted_maclist();
+    __nft_fw_set_untrusted_maclist();
     __nft_fw_set_anti_nat_permit();
+    UNLOCK_CONFIG();
     
     // Add domain whitelist settings
+    LOCK_DOMAIN();
     __nft_fw_set_user_domains_trusted();
     __nft_fw_set_wildcard_domains_trusted();
     __nft_fw_set_inner_domains_trusted();
+    UNLOCK_DOMAIN();
 
     return 1;
 }
@@ -2152,7 +2152,7 @@ nft_check_core_rules(void)
     }
 
     nlh = nftnl_nlmsg_build_hdr(buf, NFT_MSG_GETTABLE, NFPROTO_INET,
-                                NLM_F_DUMP, seq = time(NULL));
+                                NLM_F_ACK, seq = time(NULL));
     table = nftnl_table_alloc();
     if (table == NULL) {
         debug(LOG_ERR, "Cannot allocate table");

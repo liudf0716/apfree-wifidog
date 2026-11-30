@@ -624,8 +624,19 @@ portal_cache_download_async(const char *url, const char *local_path,
         return -1;
     }
 
-    /* Use global event base (works for both proactive and lazy downloads) */
-    if (!g_evbase) {
+    /* Use request's event base if available, else global event base */
+    struct event_base *evb = g_evbase;
+    if (client_req) {
+        struct evhttp_connection *req_con = evhttp_request_get_connection(client_req);
+        if (req_con) {
+            struct bufferevent *bev = evhttp_connection_get_bufferevent(req_con);
+            if (bev) {
+                struct event_base *rbase = bufferevent_get_base(bev);
+                if (rbase) evb = rbase;
+            }
+        }
+    }
+    if (!evb) {
         debug(LOG_ERR, "Portal cache: event base not initialized");
         close(ctx->fd);
         unlink(ctx->tmp_path);
@@ -635,7 +646,7 @@ portal_cache_download_async(const char *url, const char *local_path,
     }
 
     /* Create HTTP connection */
-    struct evhttp_connection *evcon = evhttp_connection_base_new(g_evbase, NULL, host, port);
+    struct evhttp_connection *evcon = evhttp_connection_base_new(evb, NULL, host, port);
 
     if (!evcon) {
         close(ctx->fd);
@@ -736,77 +747,25 @@ ev_http_callback_portal_cache(struct evhttp_request *req, void *arg)
     char key[PORTAL_CACHE_KEY_LEN];
     int i;
     for (i = 0; i < 64 && key_start[i] && key_start[i] != '?' && key_start[i] != '/'; i++) {
+        if (!isxdigit((unsigned char)key_start[i])) {
+            evhttp_send_error(req, HTTP_NOTFOUND, "Invalid Key");
+            return;
+        }
         key[i] = key_start[i];
     }
-    if (i != 64) {
+    if (i != 64 || (key_start[i] != '\0' && key_start[i] != '?' && key_start[i] != '/')) {
         evhttp_send_error(req, HTTP_NOTFOUND, "Invalid Key");
         return;
     }
     key[64] = '\0';
 
-    /* Extract orig query parameter */
-    char original_url[512] = {0};
-    const char *query_string = strchr(uri, '?');
-    if (query_string) {
-        struct evkeyvalq params;
-        evhttp_parse_query(query_string, &params);
-        const char *orig_value = evhttp_find_header(&params, "orig");
-        if (orig_value) {
-            base64url_decode(orig_value, original_url, sizeof(original_url));
-            debug(LOG_DEBUG, "Portal cache: decoded orig URL: %s", original_url);
-        }
-        evhttp_clear_headers(&params);
-    }
-
     pthread_mutex_lock(&g_cache.lock);
     portal_cache_entry_t *entry = portal_cache_lookup(key);
 
     if (!entry || !portal_cache_is_valid(entry)) {
-        /* Entry is missing, expired, or in error state */
+        /* Do not fetch arbitrary client-supplied ?orig= URLs (SSRF/storage DoS);
+         * only serve pre-cached/pre-registered portal resources. */
         if (!entry || entry->state == CACHE_EMPTY || entry->state == CACHE_ERROR) {
-            /* Start new download if we have original URL */
-            if (original_url[0]) {
-                debug(LOG_INFO, "Portal cache miss, async downloading: %s", original_url);
-
-                char local_path[330];
-                snprintf(local_path, sizeof(local_path), "%s/%s", g_cache.cache_dir, key);
-                const char *content_type = portal_cache_get_content_type(original_url);
-
-                /* Find or create cache entry */
-                if (!entry) {
-                    entry = find_free_entry();
-                }
-                if (!entry) {
-                    pthread_mutex_unlock(&g_cache.lock);
-                    evhttp_send_error(req, HTTP_SERVUNAVAIL, "Cache Full");
-                    evhttp_request_free(req);
-                    return;
-                }
-                /* Initialize entry for downloading */
-                strncpy(entry->url, original_url, sizeof(entry->url) - 1);
-                strncpy(entry->cache_key, key, sizeof(entry->cache_key) - 1);
-                strncpy(entry->local_path, local_path, sizeof(entry->local_path) - 1);
-                strncpy(entry->content_type, content_type, sizeof(entry->content_type) - 1);
-                entry->state = CACHE_DOWNLOADING;
-                entry->pending_clients = NULL;
-                pthread_mutex_unlock(&g_cache.lock);
-
-                /* Defer client response until download completes */
-                evhttp_request_own(req);
-
-                /* Start async download */
-                if (portal_cache_download_async(original_url, local_path, key,
-                                                content_type, entry, req) != 0) {
-                    entry->state = CACHE_EMPTY;
-                    evhttp_send_error(req, HTTP_NOTFOUND, "Download Failed");
-                    evhttp_request_free(req);
-                    return;
-                }
-
-                /* Response will be sent in download_complete_cb */
-                return;
-            }
-
             pthread_mutex_unlock(&g_cache.lock);
             evhttp_send_error(req, HTTP_NOTFOUND, "Cache Miss");
             return;
