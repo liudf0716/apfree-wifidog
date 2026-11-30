@@ -1552,6 +1552,75 @@ struct evdns_domain_req {
 	trusted_domain_t which;
 };
 
+static t_domain_trusted *
+find_trusted_domain_locked(trusted_domain_t which, const char *domain)
+{
+	s_config *config = config_get_config();
+	t_domain_trusted *p = NULL;
+	if (which == INNER_TRUSTED_DOMAIN)
+		p = config->inner_domains_trusted;
+	else if (which == USER_TRUSTED_DOMAIN)
+		p = config->domains_trusted;
+
+	while (p && (!p->domain || strcmp(p->domain, domain) != 0))
+		p = p->next;
+	return p;
+}
+
+static int
+extract_addrinfo_ip(const struct evutil_addrinfo *ai, char *hostname, size_t hlen,
+                    ip_type_t *ip_type, struct in_addr *v4, struct in6_addr *v6)
+{
+	memset(hostname, 0, hlen);
+	if (ai->ai_family == AF_INET) {
+		struct sockaddr_in *sin = (struct sockaddr_in *)ai->ai_addr;
+		if (!evutil_inet_ntop(AF_INET, &sin->sin_addr, hostname, hlen))
+			return 0;
+		*ip_type = IP_TYPE_IPV4;
+		*v4 = sin->sin_addr;
+		return 1;
+	}
+	if (ai->ai_family == AF_INET6) {
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ai->ai_addr;
+		if (!evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, hostname, hlen))
+			return 0;
+		*ip_type = IP_TYPE_IPV6;
+		*v6 = sin6->sin6_addr;
+		return 1;
+	}
+	return 0;
+}
+
+static void
+trusted_domain_add_ip_locked(t_domain_trusted *p, const struct evutil_addrinfo *ai)
+{
+	char hostname[INET6_ADDRSTRLEN];
+	ip_type_t ip_type;
+	struct in_addr v4;
+	struct in6_addr v6;
+
+	if (!extract_addrinfo_ip(ai, hostname, sizeof(hostname), &ip_type, &v4, &v6))
+		return;
+
+	debug(LOG_DEBUG, "parse domain (%s) ip (%s)", p->domain, hostname);
+	for (t_ip_trusted *ipt = p->ips_trusted; ipt != NULL; ipt = ipt->next) {
+		if (strcmp(ipt->ip, hostname) == 0)
+			return;
+	}
+
+	t_ip_trusted *ipt = (t_ip_trusted *)calloc(1, sizeof(t_ip_trusted));
+	if (!ipt)
+		return;
+	snprintf(ipt->ip, sizeof(ipt->ip), "%s", hostname);
+	ipt->ip_type = ip_type;
+	if (ip_type == IP_TYPE_IPV4)
+		ipt->uip.ipv4 = v4;
+	else
+		ipt->uip.ipv6 = v6;
+	ipt->next = p->ips_trusted;
+	p->ips_trusted = ipt;
+}
+
 void evdns_add_trusted_domain_ip_cb(int errcode, struct evutil_addrinfo *addr, void *ptr)
 {
 	struct evdns_domain_req *req = ptr;
@@ -1561,108 +1630,44 @@ void evdns_add_trusted_domain_ip_cb(int errcode, struct evutil_addrinfo *addr, v
 		return;
 	}
 
-    if (errcode) {
+	if (errcode) {
 		debug(LOG_INFO, "parse domain %s , error: %s",
 		      req->domain ? req->domain : "(null)", evutil_gai_strerror(errcode));
-		if (addr)
-			evutil_freeaddrinfo(addr);
-		free(req->domain);
-		free(req);
-		return;
+		goto cleanup;
 	}
 
 	LOCK_DOMAIN();
-	s_config *config = config_get_config();
-	t_domain_trusted *p = NULL;
-	if (req->which == INNER_TRUSTED_DOMAIN)
-		p = config->inner_domains_trusted;
-	else if (req->which == USER_TRUSTED_DOMAIN)
-		p = config->domains_trusted;
-
-	while (p && (!p->domain || strcmp(p->domain, req->domain) != 0))
-		p = p->next;
-
+	t_domain_trusted *p = find_trusted_domain_locked(req->which, req->domain);
 	if (p) {
-		struct evutil_addrinfo *ai;
-		char hostname[INET6_ADDRSTRLEN];
-		for (ai = addr; ai; ai = ai->ai_next) {
-			const char *s = NULL;
-			ip_type_t ip_type;
-			struct in_addr v4;
-			struct in6_addr v6;
-
-			memset(hostname, 0, sizeof(hostname));
-			if (ai->ai_family == AF_INET) {
-				struct sockaddr_in *sin = (struct sockaddr_in *)ai->ai_addr;
-				s = evutil_inet_ntop(AF_INET, &sin->sin_addr, hostname, sizeof(hostname));
-				ip_type = IP_TYPE_IPV4;
-				v4 = sin->sin_addr;
-			} else if (ai->ai_family == AF_INET6) {
-				struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ai->ai_addr;
-				s = evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, hostname, sizeof(hostname));
-				ip_type = IP_TYPE_IPV6;
-				v6 = sin6->sin6_addr;
-			} else {
-				continue;
-			}
-
-			if (!s) {
-				continue;
-			}
-
-			t_ip_trusted *ipt = p->ips_trusted;
-			debug(LOG_DEBUG, "parse domain (%s) ip (%s)", p->domain, s);
-			while (ipt) {
-				if (strcmp(ipt->ip, hostname) == 0)
-					break;
-				ipt = ipt->next;
-			}
-
-			if (ipt == NULL) {
-				ipt = (t_ip_trusted *)calloc(1, sizeof(t_ip_trusted));
-				if (!ipt)
-					continue;
-				snprintf(ipt->ip, sizeof(ipt->ip), "%s", hostname);
-				ipt->ip_type = ip_type;
-				if (ip_type == IP_TYPE_IPV4)
-					ipt->uip.ipv4 = v4;
-				else
-					ipt->uip.ipv6 = v6;
-				ipt->next = p->ips_trusted;
-				p->ips_trusted = ipt;
-			}
-		}
+		for (struct evutil_addrinfo *ai = addr; ai; ai = ai->ai_next)
+			trusted_domain_add_ip_locked(p, ai);
 	}
 	UNLOCK_DOMAIN();
 
+cleanup:
 	if (addr)
 		evutil_freeaddrinfo(addr);
 	free(req->domain);
 	free(req);
 }
 
-static void 
-thread_evdns_parse_trusted_domain_2_ip(void *arg)
+static void
+free_domain_name_list(char **domains, size_t count)
 {
-	trusted_domain_t which = *(trusted_domain_t *)arg;
+	for (size_t i = 0; i < count; i++)
+		free(domains[i]);
+	free(domains);
+}
+
+static char **
+snapshot_trusted_domain_names(trusted_domain_t which, size_t *out_count)
+{
 	s_config *config = config_get_config();
-	t_domain_trusted *p = NULL;
-	free(arg);
-
-	if (which != INNER_TRUSTED_DOMAIN && which != USER_TRUSTED_DOMAIN)
-		return;
-
-	char *dns_timeout_copy = NULL;
-	LOCK_CONFIG();
-	if (config->dns_timeout)
-		dns_timeout_copy = safe_strdup(config->dns_timeout);
-	UNLOCK_CONFIG();
+	*out_count = 0;
 
 	LOCK_DOMAIN();
-	if (which == INNER_TRUSTED_DOMAIN)
-		p = config->inner_domains_trusted;
-	else
-		p = config->domains_trusted;
+	t_domain_trusted *p = (which == INNER_TRUSTED_DOMAIN)
+		? config->inner_domains_trusted : config->domains_trusted;
 
 	size_t domain_count = 0;
 	for (t_domain_trusted *it = p; it != NULL; it = it->next) {
@@ -1671,16 +1676,15 @@ thread_evdns_parse_trusted_domain_2_ip(void *arg)
 	}
 	if (domain_count == 0) {
 		UNLOCK_DOMAIN();
-		free(dns_timeout_copy);
-		debug(LOG_DEBUG, "parsed [%s] domain list is empty", which == INNER_TRUSTED_DOMAIN ? "inner" : "user");
-		return;
+		debug(LOG_DEBUG, "parsed [%s] domain list is empty",
+		      which == INNER_TRUSTED_DOMAIN ? "inner" : "user");
+		return NULL;
 	}
 
 	char **domains = calloc(domain_count, sizeof(char *));
 	if (!domains) {
 		UNLOCK_DOMAIN();
-		free(dns_timeout_copy);
-		return;
+		return NULL;
 	}
 	size_t idx = 0;
 	for (t_domain_trusted *it = p; it != NULL && idx < domain_count; it = it->next) {
@@ -1689,34 +1693,36 @@ thread_evdns_parse_trusted_domain_2_ip(void *arg)
 	}
 	UNLOCK_DOMAIN();
 
+	*out_count = idx;
+	return domains;
+}
+
+static int
+init_evdns_context(const char *dns_timeout, struct event_base **base_out, struct evdns_base **dns_out)
+{
 	struct event_base *base = event_base_new();
-    if (!base) {
-		for (size_t i = 0; i < idx; i++) free(domains[i]);
-		free(domains);
-		free(dns_timeout_copy);
-        return;    
-    }
-    struct evdns_base *dnsbase = evdns_base_new(base, EVDNS_BASE_DISABLE_WHEN_INACTIVE);
-    if (!dnsbase) {
-		for (size_t i = 0; i < idx; i++) free(domains[i]);
-		free(domains);
-		free(dns_timeout_copy);
-        event_base_free(base);
-        return;
-    }
-
-	if (dns_timeout_copy) {
-		evdns_base_set_option(dnsbase, "timeout", dns_timeout_copy);
-		free(dns_timeout_copy);
+	if (!base)
+		return -1;
+	struct evdns_base *dnsbase = evdns_base_new(base, EVDNS_BASE_DISABLE_WHEN_INACTIVE);
+	if (!dnsbase) {
+		event_base_free(base);
+		return -1;
 	}
-	evdns_base_set_option(dnsbase, "randomize-case", "0");//TurnOff DNS-0x20 encoding
-	if (is_openwrt_platform())
-		evdns_base_nameserver_ip_add(dnsbase, "127.0.0.1");//LocalDNS
-	else
-		evdns_base_nameserver_ip_add(dnsbase, "1.1.1.1");//custom DNS
+	if (dns_timeout)
+		evdns_base_set_option(dnsbase, "timeout", dns_timeout);
+	evdns_base_set_option(dnsbase, "randomize-case", "0"); /* TurnOff DNS-0x20 encoding */
+	evdns_base_nameserver_ip_add(dnsbase, is_openwrt_platform() ? "127.0.0.1" : "1.1.1.1");
+	*base_out = base;
+	*dns_out = dnsbase;
+	return 0;
+}
 
+static void
+enqueue_domain_dns_queries(struct evdns_base *dnsbase, trusted_domain_t which,
+                           char **domains, size_t count)
+{
 	struct evutil_addrinfo hints;
-	for (size_t i = 0; i < idx; i++) {
+	for (size_t i = 0; i < count; i++) {
 		struct evdns_domain_req *req = calloc(1, sizeof(*req));
 		if (!req) {
 			free(domains[i]);
@@ -1732,21 +1738,55 @@ thread_evdns_parse_trusted_domain_2_ip(void *arg)
 		hints.ai_protocol = IPPROTO_TCP;
 
 		evdns_getaddrinfo(dnsbase, req->domain, NULL,
-			  &hints, evdns_add_trusted_domain_ip_cb, req);
+				  &hints, evdns_add_trusted_domain_ip_cb, req);
 	}
+}
+
+static void 
+thread_evdns_parse_trusted_domain_2_ip(void *arg)
+{
+	trusted_domain_t which = *(trusted_domain_t *)arg;
+	s_config *config = config_get_config();
+	free(arg);
+
+	if (which != INNER_TRUSTED_DOMAIN && which != USER_TRUSTED_DOMAIN)
+		return;
+
+	char *dns_timeout_copy = NULL;
+	LOCK_CONFIG();
+	if (config->dns_timeout)
+		dns_timeout_copy = safe_strdup(config->dns_timeout);
+	UNLOCK_CONFIG();
+
+	size_t count = 0;
+	char **domains = snapshot_trusted_domain_names(which, &count);
+	if (!domains) {
+		free(dns_timeout_copy);
+		return;
+	}
+
+	struct event_base *base = NULL;
+	struct evdns_base *dnsbase = NULL;
+	if (init_evdns_context(dns_timeout_copy, &base, &dnsbase) != 0) {
+		free_domain_name_list(domains, count);
+		free(dns_timeout_copy);
+		return;
+	}
+	free(dns_timeout_copy);
+
+	enqueue_domain_dns_queries(dnsbase, which, domains, count);
 	free(domains);
-	
-	debug(LOG_INFO, "parse domain end, begin event_loop "); 
+
+	debug(LOG_INFO, "parse domain end, begin event_loop ");
 	event_base_dispatch(base);
 
-	// after parse domains' ip, refresh the rule
-	if(which == INNER_TRUSTED_DOMAIN)
+	if (which == INNER_TRUSTED_DOMAIN)
 		fw_refresh_inner_domains_trusted();
 	else if (which == USER_TRUSTED_DOMAIN)
 		fw_refresh_user_domains_trusted();
-	
+
 	evdns_base_free(dnsbase, 1);
-    event_base_free(base);
+	event_base_free(base);
 }
 
 void 
@@ -2250,77 +2290,108 @@ get_ifname_from_proc_route_v4(const struct in_addr *target, char *ifname)
 	return 0;
 }
 
+static int
+parse_rtm_route_oif(const struct nlmsghdr *nh, char *ifname)
+{
+	struct rtmsg *rtm = (struct rtmsg *)NLMSG_DATA(nh);
+	int rta_len = (int)nh->nlmsg_len - (int)NLMSG_LENGTH(sizeof(*rtm));
+	for (struct rtattr *ra = RTM_RTA(rtm); RTA_OK(ra, rta_len); ra = RTA_NEXT(ra, rta_len)) {
+		if (ra->rta_type != RTA_OIF || RTA_PAYLOAD(ra) != sizeof(int))
+			continue;
+		int oif = 0;
+		memcpy(&oif, RTA_DATA(ra), sizeof(int));
+		if (oif > 0 && if_indextoname((unsigned int)oif, ifname) != NULL)
+			return 1;
+	}
+	return 0;
+}
+
+static int
+parse_netlink_route_resp(char *resp, ssize_t len, char *ifname)
+{
+	size_t rem = (size_t)len;
+	for (struct nlmsghdr *nh = (struct nlmsghdr *)resp; NLMSG_OK(nh, rem); nh = NLMSG_NEXT(nh, rem)) {
+		if (nh->nlmsg_type == NLMSG_ERROR || nh->nlmsg_type == NLMSG_DONE)
+			break;
+		if (nh->nlmsg_type == RTM_NEWROUTE && parse_rtm_route_oif(nh, ifname))
+			return 1;
+	}
+	return 0;
+}
+
+static int
+query_ifname_via_netlink(int is_ipv6, const unsigned char *addr_buf, size_t addr_len, char *ifname)
+{
+	int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (nl < 0)
+		return 0;
+
+	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	struct {
+		struct nlmsghdr nlh;
+		struct rtmsg rtm;
+		char attrbuf[128];
+	} req;
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+	req.nlh.nlmsg_type = RTM_GETROUTE;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST;
+	req.nlh.nlmsg_seq = 1;
+	req.rtm.rtm_family = is_ipv6 ? AF_INET6 : AF_INET;
+	req.rtm.rtm_dst_len = is_ipv6 ? 128 : 32;
+
+	struct rtattr *rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nlh.nlmsg_len));
+	rta->rta_type = RTA_DST;
+	rta->rta_len = (unsigned short)RTA_LENGTH(addr_len);
+	memcpy(RTA_DATA(rta), addr_buf, addr_len);
+	req.nlh.nlmsg_len = NLMSG_ALIGN(req.nlh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+
+	int found = 0;
+	if (send(nl, &req, req.nlh.nlmsg_len, 0) >= 0) {
+		char resp[4096];
+		ssize_t len = recv(nl, resp, sizeof(resp), 0);
+		if (len > 0)
+			found = parse_netlink_route_resp(resp, len, ifname);
+	}
+	close(nl);
+	return found;
+}
+
+static int
+parse_ip_for_route(const char *address, unsigned char *addr_buf, size_t *addr_len, int *is_ipv6)
+{
+	if (is_valid_ip(address)) {
+		*is_ipv6 = 0;
+		*addr_len = sizeof(struct in_addr);
+		return inet_pton(AF_INET, address, addr_buf) == 1;
+	}
+	if (is_valid_ip6(address)) {
+		*is_ipv6 = 1;
+		*addr_len = sizeof(struct in6_addr);
+		return inet_pton(AF_INET6, address, addr_buf) == 1;
+	}
+	debug(LOG_WARNING, "get_ifname_by_address: invalid IP address '%s'", address);
+	return 0;
+}
+
 int
 get_ifname_by_address(const char *address,  char *ifname)
 {
 	if (!address || !ifname)
 		return 0;
 
-	int is_ipv4 = is_valid_ip(address);
-	int is_ipv6 = (!is_ipv4 && is_valid_ip6(address));
-	if (!is_ipv4 && !is_ipv6) {
-		debug(LOG_WARNING, "get_ifname_by_address: invalid IP address '%s'", address);
-		return 0;
-	}
-
 	unsigned char addr_buf[sizeof(struct in6_addr)];
-	size_t addr_len = is_ipv6 ? sizeof(struct in6_addr) : sizeof(struct in_addr);
-	if (inet_pton(is_ipv6 ? AF_INET6 : AF_INET, address, addr_buf) != 1)
+	size_t addr_len = 0;
+	int is_ipv6 = 0;
+	if (!parse_ip_for_route(address, addr_buf, &addr_len, &is_ipv6))
 		return 0;
 
-	int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-	if (nl >= 0) {
-		struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-		setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (query_ifname_via_netlink(is_ipv6, addr_buf, addr_len, ifname))
+		return 1;
 
-		struct {
-			struct nlmsghdr nlh;
-			struct rtmsg rtm;
-			char attrbuf[128];
-		} req;
-		memset(&req, 0, sizeof(req));
-		req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
-		req.nlh.nlmsg_type = RTM_GETROUTE;
-		req.nlh.nlmsg_flags = NLM_F_REQUEST;
-		req.nlh.nlmsg_seq = 1;
-		req.rtm.rtm_family = is_ipv6 ? AF_INET6 : AF_INET;
-		req.rtm.rtm_dst_len = is_ipv6 ? 128 : 32;
-
-		struct rtattr *rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nlh.nlmsg_len));
-		rta->rta_type = RTA_DST;
-		rta->rta_len = (unsigned short)RTA_LENGTH(addr_len);
-		memcpy(RTA_DATA(rta), addr_buf, addr_len);
-		req.nlh.nlmsg_len = NLMSG_ALIGN(req.nlh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
-
-		if (send(nl, &req, req.nlh.nlmsg_len, 0) >= 0) {
-			char resp[4096];
-			ssize_t len = recv(nl, resp, sizeof(resp), 0);
-			if (len > 0) {
-				size_t rem = (size_t)len;
-				for (struct nlmsghdr *nh = (struct nlmsghdr *)resp; NLMSG_OK(nh, rem); nh = NLMSG_NEXT(nh, rem)) {
-					if (nh->nlmsg_type == NLMSG_ERROR || nh->nlmsg_type == NLMSG_DONE)
-						break;
-					if (nh->nlmsg_type != RTM_NEWROUTE)
-						continue;
-					struct rtmsg *rtm = (struct rtmsg *)NLMSG_DATA(nh);
-					int rta_len = (int)nh->nlmsg_len - (int)NLMSG_LENGTH(sizeof(*rtm));
-					for (struct rtattr *ra = RTM_RTA(rtm); RTA_OK(ra, rta_len); ra = RTA_NEXT(ra, rta_len)) {
-						if (ra->rta_type == RTA_OIF && RTA_PAYLOAD(ra) == sizeof(int)) {
-							int oif = 0;
-							memcpy(&oif, RTA_DATA(ra), sizeof(int));
-							if (oif > 0 && if_indextoname((unsigned int)oif, ifname) != NULL) {
-								close(nl);
-								return 1;
-							}
-						}
-					}
-				}
-			}
-		}
-		close(nl);
-	}
-
-	if (is_ipv4) {
+	if (!is_ipv6) {
 		struct in_addr v4;
 		memcpy(&v4, addr_buf, sizeof(v4));
 		return get_ifname_from_proc_route_v4(&v4, ifname);
@@ -2741,6 +2812,41 @@ wd_ssl_ctx_setup_client(SSL_CTX *ctx, const char *cafile, int insecure)
 	return 0;
 }
 
+static const char *
+normalize_ssl_verify_host(const char *host, char *ip_buf, size_t ip_buf_size)
+{
+	size_t hlen = strlen(host);
+	if (hlen < 4 || host[0] != '[' || host[hlen - 1] != ']')
+		return host;
+	if (hlen - 2 >= ip_buf_size)
+		return NULL;
+	memcpy(ip_buf, host + 1, hlen - 2);
+	ip_buf[hlen - 2] = '\0';
+	if (!is_valid_ip6(ip_buf))
+		return NULL;
+	return ip_buf;
+}
+
+static int
+apply_ssl_peer_verify(SSL *ssl, const char *verify_target, int is_ip)
+{
+	SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+	X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+	if (!param) {
+		debug(LOG_ERR, "SSL_get0_param failed for %s", verify_target);
+		return -1;
+	}
+	int ok = is_ip
+		? X509_VERIFY_PARAM_set1_ip_asc(param, verify_target)
+		: X509_VERIFY_PARAM_set1_host(param, verify_target, 0);
+	if (ok != 1) {
+		debug(LOG_ERR, "X509_VERIFY_PARAM_set1_%s failed for %s",
+		      is_ip ? "ip_asc" : "host", verify_target);
+		return -1;
+	}
+	return 0;
+}
+
 int
 wd_ssl_setup_host_verify(SSL *ssl, const char *host, int insecure)
 {
@@ -2748,47 +2854,19 @@ wd_ssl_setup_host_verify(SSL *ssl, const char *host, int insecure)
 		return -1;
 
 	char ip_buf[INET6_ADDRSTRLEN] = {0};
-	const char *verify_target = host;
-	size_t hlen = strlen(host);
-	if (hlen >= 4 && host[0] == '[' && host[hlen - 1] == ']') {
-		if (hlen - 2 >= sizeof(ip_buf))
-			return -1;
-		memcpy(ip_buf, host + 1, hlen - 2);
-		ip_buf[hlen - 2] = '\0';
-		if (!is_valid_ip6(ip_buf))
-			return -1;
-		verify_target = ip_buf;
-	}
+	const char *verify_target = normalize_ssl_verify_host(host, ip_buf, sizeof(ip_buf));
+	if (!verify_target)
+		return -1;
 
 	int is_ip = is_valid_ip(verify_target) || is_valid_ip6(verify_target);
-	if (!is_ip) {
-		if (SSL_set_tlsext_host_name(ssl, verify_target) != 1) {
-			debug(LOG_ERR, "SSL_set_tlsext_host_name failed for %s", verify_target);
-			return -1;
-		}
+	if (!is_ip && SSL_set_tlsext_host_name(ssl, verify_target) != 1) {
+		debug(LOG_ERR, "SSL_set_tlsext_host_name failed for %s", verify_target);
+		return -1;
 	}
 
 	if (insecure) {
 		SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
 		return 0;
 	}
-
-	SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
-	X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-	if (!param) {
-		debug(LOG_ERR, "SSL_get0_param failed for %s", verify_target);
-		return -1;
-	}
-	if (is_ip) {
-		if (X509_VERIFY_PARAM_set1_ip_asc(param, verify_target) != 1) {
-			debug(LOG_ERR, "X509_VERIFY_PARAM_set1_ip_asc failed for %s", verify_target);
-			return -1;
-		}
-	} else {
-		if (X509_VERIFY_PARAM_set1_host(param, verify_target, 0) != 1) {
-			debug(LOG_ERR, "X509_VERIFY_PARAM_set1_host failed for %s", verify_target);
-			return -1;
-		}
-	}
-	return 0;
+	return apply_ssl_peer_verify(ssl, verify_target, is_ip);
 }

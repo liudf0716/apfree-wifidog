@@ -252,13 +252,17 @@ thread_wdctl(void *arg)
         return;
     }
 
-    /* Restrict permissions on the socket inode before bind() to avoid a TOCTOU window */
+    /* Restrict permissions on the socket before bind() via umask to avoid CWE-362 TOCTOU */
     (void)fchmod(sock_fd, 0600);
 
-    if (bind(sock_fd, (struct sockaddr *)su_socket, sizeof(struct sockaddr_un)) != 0 ||
-        chmod(su_socket->sun_path, 0600) != 0) {
-        debug(LOG_ERR, "Failed to bind/chmod 0600 on wdctl socket %s: %s",
-              su_socket->sun_path, strerror(errno));
+    mode_t old_umask = umask(0177);
+    int bind_rc = bind(sock_fd, (struct sockaddr *)su_socket, sizeof(struct sockaddr_un));
+    int bind_err = errno;
+    umask(old_umask);
+
+    if (bind_rc != 0) {
+        debug(LOG_ERR, "Failed to bind 0600 wdctl socket %s: %s",
+              su_socket->sun_path, strerror(bind_err));
         close(sock_fd);
         unlink(su_socket->sun_path);
         event_base_free(wdctl_base);
@@ -721,6 +725,52 @@ wdctl_user_cfg_save(struct bufferevent *fd)
     bufferevent_write(fd, "Yes", 3);
 }
 
+static int
+wdctl_parse_auth_client_json(const char *args, json_object **out_info,
+                             const char **out_mac, const char **out_ip)
+{
+    json_object *client_info = json_tokener_parse(args);
+    if (is_error(client_info) || json_object_get_type(client_info) != json_type_object) {
+        debug(LOG_ERR, "json_tokener_parse failed: args is %s", args);
+        if (client_info) json_object_put(client_info);
+        return -1;
+    }
+
+    json_object *mac_jo = NULL;
+    json_object *ip_jo = NULL;
+    if (!json_object_object_get_ex(client_info, "mac", &mac_jo) ||
+        !json_object_object_get_ex(client_info, "ip", &ip_jo)) {
+        debug(LOG_ERR, "json_object_object_get_ex failed");
+        json_object_put(client_info);
+        return -1;
+    }
+
+    const char *mac = json_object_get_string(mac_jo);
+    const char *ip = json_object_get_string(ip_jo);
+    if (!is_valid_mac(mac) || !(is_valid_ip(ip) || is_valid_ip6(ip))) {
+        debug(LOG_ERR, "is_valid_mac or is_valid_ip failed");
+        json_object_put(client_info);
+        return -1;
+    }
+
+    *out_info = client_info;
+    *out_mac = mac;
+    *out_ip = ip;
+    return 0;
+}
+
+static t_gateway_setting *
+wdctl_resolve_client_gateway(const char *ip)
+{
+    int addr_type = is_valid_ip(ip) ? 1 : (is_valid_ip6(ip) ? 2 : 0);
+    t_gateway_setting *gw = addr_type ? get_gateway_setting_by_addr(ip, addr_type) : NULL;
+    if (!gw) {
+        debug(LOG_WARNING, "wdctl_add_auth_client: cannot determine gateway for %s, using default settings", ip);
+        gw = get_gateway_settings();
+    }
+    return gw;
+}
+
 /**
  *@brief add auth client for testing
  *
@@ -728,52 +778,22 @@ wdctl_user_cfg_save(struct bufferevent *fd)
 static void
 wdctl_add_auth_client(struct bufferevent *fd, const char *args)
 {
-    json_object *client_info = json_tokener_parse(args);
-    if(is_error(client_info) || json_object_get_type(client_info) != json_type_object) { 
-        debug(LOG_ERR, "json_tokener_parse failed: args is %s", args);
+    json_object *client_info = NULL;
+    const char *mac = NULL;
+    const char *ip = NULL;
+
+    if (wdctl_parse_auth_client_json(args, &client_info, &mac, &ip) != 0) {
         goto OUT;
     }
 
-    json_object *mac_jo = NULL;
-    json_object *ip_jo 	= NULL;
-    if(!json_object_object_get_ex(client_info, "mac", &mac_jo) || 
-       !json_object_object_get_ex(client_info, "ip", &ip_jo)) { 
-        debug(LOG_ERR, "json_object_object_get_ex failed");
-        goto OUT;
-    }
-
-    const char *mac  = json_object_get_string(mac_jo);
-    const char *ip	 = json_object_get_string(ip_jo);
-    if (!is_valid_mac(mac) || 
-        !(is_valid_ip(ip) || is_valid_ip6(ip)) ) {
-        debug(LOG_ERR, "is_valid_mac or is_valid_ip failed");
-        goto OUT;
-    }
-
-    /* Determine which gateway setting this client belongs to. Prefer matching
-     * by IP/network, then by interface, then fall back to head of gateway
-     * list if nothing matches. */
-    t_gateway_setting *gw = NULL;
-    int addr_type = 0; /* 1 = ipv4, 2 = ipv6 */
-    if (is_valid_ip(ip)) addr_type = 1;
-    else if (is_valid_ip6(ip)) addr_type = 2;
-
-    if (addr_type != 0) {
-        gw = get_gateway_setting_by_addr(ip, addr_type);
-    }
-
-    if (!gw) {
-        debug(LOG_WARNING, "wdctl_add_auth_client: cannot determine gateway for %s, using default settings", ip);
-        gw = get_gateway_settings();
-    }
+    t_gateway_setting *gw = wdctl_resolve_client_gateway(ip);
 
     /* Add client to client list; token is not available for wdctl command
      * client_list_add() inserts at head and expects the caller to hold the
      * client list lock. Acquire the lock to avoid races. */
-    t_client *client = NULL;
     t_client *dup = NULL;
     LOCK_CLIENT_LIST();
-    client = client_list_add(ip, mac, NULL, gw);
+    t_client *client = client_list_add(ip, mac, NULL, gw);
     if (!client) {
         UNLOCK_CLIENT_LIST();
         debug(LOG_ERR, "wdctl_add_auth_client: failed to add client %s %s", ip, mac);
@@ -793,7 +813,7 @@ wdctl_add_auth_client(struct bufferevent *fd, const char *args)
     if (dup) {
         client_free_node(dup);
     }
-    
+
 OUT:
     if (client_info) json_object_put(client_info);
     bufferevent_write(fd, "Yes", 3);

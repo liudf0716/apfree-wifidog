@@ -728,57 +728,81 @@ download_complete_cb(struct evhttp_request *down_req, void *arg)
     free(ctx);
 }
 
+static struct evhttp_connection *
+portal_cache_create_https_conn(download_context_t *ctx)
+{
+    int insecure = 0;
+    LOCK_CONFIG();
+    insecure = config_get_config()->tls_insecure;
+    UNLOCK_CONFIG();
+
+    SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
+    if (!ssl_ctx || wd_ssl_ctx_setup_client(ssl_ctx, NULL, insecure) != 0) {
+        if (ssl_ctx) SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    SSL *ssl = SSL_new(ssl_ctx);
+    if (!ssl || wd_ssl_setup_host_verify(ssl, ctx->host, insecure) != 0) {
+        if (ssl) SSL_free(ssl);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    struct bufferevent *bev = bufferevent_openssl_socket_new(
+        ctx->dl_base, -1, ssl, BUFFEREVENT_SSL_CONNECTING,
+        BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
+    if (!bev) {
+        SSL_free(ssl);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    struct evhttp_connection *evcon = evhttp_connection_base_bufferevent_new(
+        ctx->dl_base, NULL, bev, ctx->host, (unsigned short)ctx->port);
+    if (!evcon) {
+        bufferevent_free(bev);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    ctx->ssl_ctx = ssl_ctx;
+    return evcon;
+}
+
+static void
+portal_cache_cleanup_failed_dispatch(download_context_t *ctx)
+{
+    if (ctx->evcon) {
+        evhttp_connection_free(ctx->evcon);
+        ctx->evcon = NULL;
+    }
+    if (ctx->ssl_ctx) {
+        SSL_CTX_free(ctx->ssl_ctx);
+        ctx->ssl_ctx = NULL;
+    }
+    if (ctx->fd >= 0) {
+        close(ctx->fd);
+        ctx->fd = -1;
+    }
+    unlink(ctx->tmp_path);
+}
+
 static int
 portal_cache_dispatch_request(download_context_t *ctx)
 {
-    struct evhttp_connection *evcon = NULL;
-
-    if (ctx->is_https) {
-        int insecure = 0;
-        LOCK_CONFIG();
-        insecure = config_get_config()->tls_insecure;
-        UNLOCK_CONFIG();
-
-        SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
-        if (!ssl_ctx || wd_ssl_ctx_setup_client(ssl_ctx, NULL, insecure) != 0) {
-            if (ssl_ctx) SSL_CTX_free(ssl_ctx);
-            goto fail;
-        }
-        SSL *ssl = SSL_new(ssl_ctx);
-        if (!ssl || wd_ssl_setup_host_verify(ssl, ctx->host, insecure) != 0) {
-            if (ssl) SSL_free(ssl);
-            SSL_CTX_free(ssl_ctx);
-            goto fail;
-        }
-        struct bufferevent *bev = bufferevent_openssl_socket_new(
-            ctx->dl_base, -1, ssl, BUFFEREVENT_SSL_CONNECTING,
-            BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
-        if (!bev) {
-            SSL_free(ssl);
-            SSL_CTX_free(ssl_ctx);
-            goto fail;
-        }
-        evcon = evhttp_connection_base_bufferevent_new(
-            ctx->dl_base, NULL, bev, ctx->host, (unsigned short)ctx->port);
-        if (!evcon) {
-            bufferevent_free(bev);
-            SSL_CTX_free(ssl_ctx);
-            goto fail;
-        }
-        ctx->ssl_ctx = ssl_ctx;
-    } else {
-        evcon = evhttp_connection_base_new(
-            ctx->dl_base, NULL, ctx->host, (unsigned short)ctx->port);
-        if (!evcon)
-            goto fail;
+    struct evhttp_connection *evcon = ctx->is_https
+        ? portal_cache_create_https_conn(ctx)
+        : evhttp_connection_base_new(ctx->dl_base, NULL, ctx->host, (unsigned short)ctx->port);
+    if (!evcon) {
+        portal_cache_cleanup_failed_dispatch(ctx);
+        return -1;
     }
 
     evhttp_connection_set_timeout(evcon, 30);
     ctx->evcon = evcon;
 
     struct evhttp_request *down_req = evhttp_request_new(download_complete_cb, ctx);
-    if (!down_req)
-        goto fail;
+    if (!down_req) {
+        portal_cache_cleanup_failed_dispatch(ctx);
+        return -1;
+    }
 
     evhttp_request_set_chunked_cb(down_req, download_chunk_cb);
     evhttp_add_header(evhttp_request_get_output_headers(down_req), "Host",
@@ -795,27 +819,12 @@ portal_cache_dispatch_request(download_context_t *ctx)
 
     if (evhttp_make_request(evcon, down_req, EVHTTP_REQ_GET, ctx->full_path) != 0) {
         debug(LOG_ERR, "Portal cache: failed to make request to %s", log_host);
-        goto fail;
+        portal_cache_cleanup_failed_dispatch(ctx);
+        return -1;
     }
 
     debug(LOG_INFO, "Portal cache async download started: %s", log_url);
     return 0;
-
-fail:
-    if (ctx->evcon) {
-        evhttp_connection_free(ctx->evcon);
-        ctx->evcon = NULL;
-    }
-    if (ctx->ssl_ctx) {
-        SSL_CTX_free(ctx->ssl_ctx);
-        ctx->ssl_ctx = NULL;
-    }
-    if (ctx->fd >= 0) {
-        close(ctx->fd);
-        ctx->fd = -1;
-    }
-    unlink(ctx->tmp_path);
-    return -1;
 }
 
 static void

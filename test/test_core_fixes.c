@@ -200,55 +200,81 @@ int __wrap_bpf_map_get_next_key(int fd, const void *key, void *next_key);
 int __wrap_libbpf_num_possible_cpus(void);
 #endif
 
+static void
+mock_capture_nft_file(const char *path, FILE *fp)
+{
+	FILE *in = __real_fopen(path, "r");
+	if (!in) return;
+	char buf[1024];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+		fwrite(buf, 1, n, fp);
+	}
+	fclose(in);
+}
+
+static void
+mock_capture_nft_stdin(FILE *fp, char *const argv[])
+{
+	char buf[1024];
+	ssize_t n;
+	size_t total = 0;
+	while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+		fwrite(buf, 1, (size_t)n, fp);
+		total += (size_t)n;
+	}
+	if (total == 0) {
+		const char *a0 = (argv && argv[0]) ? argv[0] : "";
+		const char *a1 = (argv && argv[0] && argv[1]) ? argv[1] : "";
+		fprintf(stderr, "DEBUG __wrap_execvp nft stdin 0 bytes (n=%zd errno=%d fcntl0=%d) argv=[%s,%s]\n",
+			n, errno, fcntl(STDIN_FILENO, F_GETFD), a0, a1);
+	}
+}
+
+static void
+mock_capture_nft_exec(char *const argv[])
+{
+	const char *cap = getenv("AW_TEST_NFT_CAPTURE_FILE");
+	if (!cap || !*cap) return;
+	FILE *fp = __real_fopen(cap, "a");
+	if (!fp) return;
+
+	int has_file_arg = argv && argv[1] && strcmp(argv[1], "-f") == 0 &&
+			   argv[2] && strcmp(argv[2], "-") != 0;
+	if (has_file_arg) {
+		mock_capture_nft_file(argv[2], fp);
+	} else {
+		mock_capture_nft_stdin(fp, argv);
+	}
+	fwrite("\n---END---\n", 1, 11, fp);
+	fclose(fp);
+}
+
+static int
+is_allowed_real_exec_target(const char *file)
+{
+	static const char *const allowed[] = {
+		"/bin/sh", "sh", "/bin/true", "true", "/bin/false", "false"
+	};
+	for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+		if (strcmp(file, allowed[i]) == 0) return 1;
+	}
+	return 0;
+}
+
 int
 __wrap_execvp(const char *file, char *const argv[])
 {
 	if (!file) _exit(127);
 
 	if (strcmp(file, "nft") == 0) {
-		const char *cap = getenv("AW_TEST_NFT_CAPTURE_FILE");
-		if (cap && *cap) {
-			FILE *fp = __real_fopen(cap, "a");
-			if (fp) {
-				if (argv && argv[1] && strcmp(argv[1], "-f") == 0 &&
-				    argv[2] && strcmp(argv[2], "-") != 0) {
-					FILE *in = __real_fopen(argv[2], "r");
-					if (in) {
-						char buf[1024];
-						size_t n;
-						while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-							fwrite(buf, 1, n, fp);
-						}
-						fclose(in);
-					}
-				} else {
-					char buf[1024];
-					ssize_t n;
-					size_t total = 0;
-					while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
-						fwrite(buf, 1, (size_t)n, fp);
-						total += (size_t)n;
-					}
-					if (total == 0) {
-						fprintf(stderr, "DEBUG __wrap_execvp nft stdin 0 bytes (n=%zd errno=%d fcntl0=%d) argv=[%s,%s,%s]\n",
-							n, errno, fcntl(STDIN_FILENO, F_GETFD),
-							argv && argv[0] ? argv[0] : "",
-							argv && argv[1] ? argv[1] : "",
-							argv && argv[2] ? argv[2] : "");
-					}
-				}
-				fwrite("\n---END---\n", 1, 11, fp);
-				fclose(fp);
-			}
-		}
+		mock_capture_nft_exec(argv);
 		_exit(0);
 	}
 	if (strcmp(file, "aw-bpfctl") == 0 || strcmp(file, "uci") == 0) {
 		_exit(0);
 	}
-	if (strcmp(file, "/bin/sh") == 0 || strcmp(file, "sh") == 0 ||
-	    strcmp(file, "/bin/true") == 0 || strcmp(file, "true") == 0 ||
-	    strcmp(file, "/bin/false") == 0 || strcmp(file, "false") == 0) {
+	if (is_allowed_real_exec_target(file)) {
 		return __real_execvp(file, argv);
 	}
 	_exit(126);
@@ -597,60 +623,44 @@ add_x509_ext(X509 *cert, X509 *issuer, int nid, const char *value)
 	return ok == 1 ? 0 : -1;
 }
 
-static int
-generate_test_ca_and_leaf(const char *ca_pem, const char *srv_cert_pem, const char *srv_key_pem,
-			  const char *san_ext)
+static X509 *
+build_signed_test_cert(long serial, const char *cn, EVP_PKEY *pub_key,
+                       X509 *issuer_cert, EVP_PKEY *sign_key,
+                       const char *bc_val, int ext2_nid, const char *ext2_val)
 {
-	EVP_PKEY *ca_key = gen_rsa_key();
-	EVP_PKEY *srv_key = gen_rsa_key();
-	X509 *ca = X509_new();
-	X509 *srv = X509_new();
-	if (!ca_key || !srv_key || !ca || !srv) goto fail;
-
-	X509_NAME *ca_name = X509_NAME_new();
-	X509_NAME *srv_name = X509_NAME_new();
-	if (!ca_name || !srv_name) goto fail_names;
-
-	X509_set_version(ca, 2);
-	ASN1_INTEGER_set(X509_get_serialNumber(ca), 1);
-	X509_gmtime_adj(X509_get_notBefore(ca), -60);
-	X509_gmtime_adj(X509_get_notAfter(ca), 86400);
-	X509_set_pubkey(ca, ca_key);
-	X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC,
-				   (const unsigned char *)"TestRootCA", -1, -1, 0);
-	X509_set_subject_name(ca, ca_name);
-	X509_set_issuer_name(ca, ca_name);
-	if (add_x509_ext(ca, ca, NID_basic_constraints, "critical,CA:TRUE") != 0 ||
-	    add_x509_ext(ca, ca, NID_key_usage, "critical,keyCertSign,cRLSign") != 0 ||
-	    X509_sign(ca, ca_key, EVP_sha256()) <= 0) {
-		X509_NAME_free(ca_name);
-		X509_NAME_free(srv_name);
-		goto fail;
+	X509 *cert = X509_new();
+	X509_NAME *name = X509_NAME_new();
+	if (!cert || !name) {
+		X509_NAME_free(name);
+		X509_free(cert);
+		return NULL;
 	}
 
-	X509_set_version(srv, 2);
-	ASN1_INTEGER_set(X509_get_serialNumber(srv), 2);
-	X509_gmtime_adj(X509_get_notBefore(srv), -60);
-	X509_gmtime_adj(X509_get_notAfter(srv), 86400);
-	X509_set_pubkey(srv, srv_key);
-	X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC,
-				   (const unsigned char *)"good.aw.test", -1, -1, 0);
-	X509_set_subject_name(srv, srv_name);
-	X509_set_issuer_name(srv, ca_name);
-	X509_NAME_free(ca_name);
-	X509_NAME_free(srv_name);
-	if (add_x509_ext(srv, ca, NID_basic_constraints, "CA:FALSE") != 0 ||
-	    add_x509_ext(srv, ca, NID_subject_alt_name, san_ext) != 0 ||
-	    X509_sign(srv, ca_key, EVP_sha256()) <= 0) {
-		goto fail;
-	}
-	goto write_pems;
-fail_names:
-	if (ca_name) X509_NAME_free(ca_name);
-	if (srv_name) X509_NAME_free(srv_name);
-	goto fail;
-write_pems:;
+	X509_set_version(cert, 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(cert), serial);
+	X509_gmtime_adj(X509_get_notBefore(cert), -60);
+	X509_gmtime_adj(X509_get_notAfter(cert), 86400);
+	X509_set_pubkey(cert, pub_key);
+	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+				   (const unsigned char *)cn, -1, -1, 0);
+	X509_set_subject_name(cert, name);
+	X509_set_issuer_name(cert, issuer_cert ? X509_get_subject_name(issuer_cert) : name);
+	X509_NAME_free(name);
 
+	X509 *issuer_ref = issuer_cert ? issuer_cert : cert;
+	if (add_x509_ext(cert, issuer_ref, NID_basic_constraints, bc_val) != 0 ||
+	    add_x509_ext(cert, issuer_ref, ext2_nid, ext2_val) != 0 ||
+	    X509_sign(cert, sign_key, EVP_sha256()) <= 0) {
+		X509_free(cert);
+		return NULL;
+	}
+	return cert;
+}
+
+static int
+write_test_pems(const char *ca_pem, const char *srv_cert_pem, const char *srv_key_pem,
+                X509 *ca, X509 *srv, EVP_PKEY *srv_key)
+{
 	FILE *f1 = __real_fopen(ca_pem, "w");
 	FILE *f2 = __real_fopen(srv_cert_pem, "w");
 	FILE *f3 = __real_fopen(srv_key_pem, "w");
@@ -658,22 +668,42 @@ write_pems:;
 		if (f1) fclose(f1);
 		if (f2) fclose(f2);
 		if (f3) fclose(f3);
-		goto fail;
+		return -1;
 	}
 	PEM_write_X509(f1, ca);
 	PEM_write_X509(f2, srv);
 	PEM_write_PrivateKey(f3, srv_key, NULL, NULL, 0, NULL, NULL);
-	fclose(f1); fclose(f2); fclose(f3);
-
-	EVP_PKEY_free(ca_key); EVP_PKEY_free(srv_key);
-	X509_free(ca); X509_free(srv);
+	fclose(f1);
+	fclose(f2);
+	fclose(f3);
 	return 0;
-fail:
-	if (ca_key) EVP_PKEY_free(ca_key);
-	if (srv_key) EVP_PKEY_free(srv_key);
-	if (ca) X509_free(ca);
-	if (srv) X509_free(srv);
-	return -1;
+}
+
+static int
+generate_test_ca_and_leaf(const char *ca_pem, const char *srv_cert_pem, const char *srv_key_pem,
+			  const char *san_ext)
+{
+	EVP_PKEY *ca_key = gen_rsa_key();
+	EVP_PKEY *srv_key = gen_rsa_key();
+	X509 *ca = NULL;
+	X509 *srv = NULL;
+	int rc = -1;
+
+	if (!ca_key || !srv_key) goto out;
+	ca = build_signed_test_cert(1, "TestRootCA", ca_key, NULL, ca_key,
+				    "critical,CA:TRUE", NID_key_usage, "critical,keyCertSign,cRLSign");
+	if (!ca) goto out;
+	srv = build_signed_test_cert(2, "good.aw.test", srv_key, ca, ca_key,
+				     "CA:FALSE", NID_subject_alt_name, san_ext);
+	if (!srv) goto out;
+	rc = write_test_pems(ca_pem, srv_cert_pem, srv_key_pem, ca, srv, srv_key);
+
+out:
+	EVP_PKEY_free(ca_key);
+	EVP_PKEY_free(srv_key);
+	X509_free(ca);
+	X509_free(srv);
+	return rc;
 }
 
 static int
@@ -1000,6 +1030,90 @@ lock_stress_worker(void *arg)
 	return NULL;
 }
 
+static char *
+read_test_file_all(const char *path, size_t max_bytes, size_t *out_len)
+{
+	FILE *fp = __real_fopen(path, "r");
+	if (!fp) return NULL;
+	char *buf = calloc(1, max_bytes + 1);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	size_t n = fread(buf, 1, max_bytes, fp);
+	buf[n] = '\0';
+	fclose(fp);
+	if (out_len) *out_len = n;
+	return buf;
+}
+
+static void
+verify_reconcile_untrusted_mac_capture(void)
+{
+	size_t n = 0;
+	char *buf = read_test_file_all(g_mock_nft_capture_path, 65535, &n);
+	EXPECT_TRUE(buf != NULL, "captured nft rules written");
+	if (!buf) return;
+	int has_rules = strstr(buf, "set_wifidogx_untrust_macs") != NULL &&
+			strstr(buf, "de:ad:be:ef:00:01") != NULL;
+	if (!has_rules) {
+		fprintf(stderr, "DEBUG nft_reconcile len=%zu head=%.400s\n", n, buf);
+	}
+	EXPECT_TRUE(has_rules, "fw_reconcile syncs untrusted maclist");
+	free(buf);
+}
+
+static void
+test_snapshot_ipv6_and_empty_restore(void)
+{
+	EXPECT_TRUE(client_snapshot_add_trusted_mac("aa:bb:cc:dd:ee:77", 180, "SN-INPROC-LEAK-CHECK"),
+		    "client_snapshot_add_trusted_mac succeeds without leaking serial");
+	EXPECT_TRUE(client_snapshot_remove_trusted_mac("aa:bb:cc:dd:ee:77"),
+		    "client_snapshot_remove_trusted_mac cleans up trusted MAC");
+
+	FILE *sfp = __real_fopen(g_mock_snapshot_path, "w");
+	if (sfp) {
+		fprintf(sfp,
+			"{\"online_clients\":["
+			"{\"ip\":\"192.168.10.200\",\"mac\":\"invalidmac\",\"token\":\"t\",\"gw_id\":\"testgw1\",\"gw_channel\":\"ch1\"},"
+			"{\"ip\":\"\",\"ip6\":\"2001:db8::99\",\"mac\":\"aa:bb:cc:11:22:99\",\"token\":\"tokv6\","
+			"\"fw_connection_state\":2,\"gw_id\":\"testgw1\",\"gw_channel\":\"ch1\"}"
+			"]}");
+		fclose(sfp);
+	}
+	unlink(g_mock_nft_capture_path);
+	EXPECT_EQ_INT(client_snapshot_load(), 0, "client_snapshot_load handles IPv6-only + invalid MAC entries");
+	LOCK_CLIENT_LIST();
+	t_client *restored_v6 = client_list_find_by_mac("aa:bb:cc:11:22:99");
+	int v6_ok = restored_v6 != NULL && restored_v6->ip == NULL &&
+		    restored_v6->ip6 != NULL && strcmp(restored_v6->ip6, "2001:db8::99") == 0;
+	UNLOCK_CLIENT_LIST();
+	EXPECT_TRUE(v6_ok, "IPv6-only snapshot client keeps ip==NULL and restores ip6");
+
+	char *v6buf = read_test_file_all(g_mock_nft_capture_path, 16383, NULL);
+	EXPECT_TRUE(v6buf && strstr(v6buf, "2001:db8::99") != NULL,
+		    "client_snapshot_load restores IPv6 firewall rule");
+	free(v6buf);
+
+	sfp = __real_fopen(g_mock_snapshot_path, "w");
+	if (sfp) fclose(sfp); /* 0-byte empty file */
+	client_snapshot_load();
+}
+
+static void
+run_lock_stress_threads(void)
+{
+	volatile int stop = 0;
+	pthread_t th[4];
+	lock_stress_arg_t args[4];
+	for (int i = 0; i < 4; i++) {
+		args[i].idx = i;
+		args[i].stop = &stop;
+		pthread_create(&th[i], NULL, lock_stress_worker, &args[i]);
+	}
+	for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+}
+
 static void
 test_client_snapshot_and_reconcile_locks(void)
 {
@@ -1032,73 +1146,9 @@ test_client_snapshot_and_reconcile_locks(void)
 	EXPECT_TRUE(restored != NULL, "fw_reconcile restored client from snapshot without deadlock");
 	UNLOCK_CLIENT_LIST();
 
-	/* Check captured nft script from fw_reconcile includes untrusted maclist rule */
-	FILE *fp = __real_fopen(g_mock_nft_capture_path, "r");
-	EXPECT_TRUE(fp != NULL, "captured nft rules written");
-	if (fp) {
-		char *buf = calloc(1, 65536);
-		size_t n = buf ? fread(buf, 1, 65535, fp) : 0;
-		if (buf) buf[n] = '\0';
-		fclose(fp);
-		if (!buf || strstr(buf, "set_wifidogx_untrust_macs") == NULL ||
-		    strstr(buf, "de:ad:be:ef:00:01") == NULL) {
-			fprintf(stderr, "DEBUG nft_reconcile len=%zu head=%.400s\n", n, buf ? buf : "");
-		}
-		EXPECT_TRUE(buf && strstr(buf, "set_wifidogx_untrust_macs") != NULL &&
-			    strstr(buf, "de:ad:be:ef:00:01") != NULL,
-			    "fw_reconcile syncs untrusted maclist");
-		free(buf);
-	}
-
-	/* Snapshot corrupt / empty / invalid MAC / IPv6-only restore + trusted MAC serial leak check */
-	EXPECT_TRUE(client_snapshot_add_trusted_mac("aa:bb:cc:dd:ee:77", 180, "SN-INPROC-LEAK-CHECK"),
-		    "client_snapshot_add_trusted_mac succeeds without leaking serial");
-	EXPECT_TRUE(client_snapshot_remove_trusted_mac("aa:bb:cc:dd:ee:77"),
-		    "client_snapshot_remove_trusted_mac cleans up trusted MAC");
-
-	FILE *sfp = __real_fopen(g_mock_snapshot_path, "w");
-	if (sfp) {
-		fprintf(sfp,
-			"{\"online_clients\":["
-			"{\"ip\":\"192.168.10.200\",\"mac\":\"invalidmac\",\"token\":\"t\",\"gw_id\":\"testgw1\",\"gw_channel\":\"ch1\"},"
-			"{\"ip\":\"\",\"ip6\":\"2001:db8::99\",\"mac\":\"aa:bb:cc:11:22:99\",\"token\":\"tokv6\","
-			"\"fw_connection_state\":2,\"gw_id\":\"testgw1\",\"gw_channel\":\"ch1\"}"
-			"]}");
-		fclose(sfp);
-	}
-	unlink(g_mock_nft_capture_path);
-	EXPECT_EQ_INT(client_snapshot_load(), 0, "client_snapshot_load handles IPv6-only + invalid MAC entries");
-	LOCK_CLIENT_LIST();
-	t_client *restored_v6 = client_list_find_by_mac("aa:bb:cc:11:22:99");
-	EXPECT_TRUE(restored_v6 != NULL && restored_v6->ip == NULL &&
-		    restored_v6->ip6 != NULL && strcmp(restored_v6->ip6, "2001:db8::99") == 0,
-		    "IPv6-only snapshot client keeps ip==NULL and restores ip6");
-	UNLOCK_CLIENT_LIST();
-	fp = __real_fopen(g_mock_nft_capture_path, "r");
-	if (fp) {
-		char *v6buf = calloc(1, 16384);
-		size_t vn = v6buf ? fread(v6buf, 1, 16383, fp) : 0;
-		if (v6buf) v6buf[vn] = '\0';
-		fclose(fp);
-		EXPECT_TRUE(v6buf && strstr(v6buf, "2001:db8::99") != NULL,
-			    "client_snapshot_load restores IPv6 firewall rule");
-		free(v6buf);
-	}
-
-	sfp = __real_fopen(g_mock_snapshot_path, "w");
-	if (sfp) fclose(sfp); /* 0-byte empty file */
-	client_snapshot_load();
-
-	/* Concurrent lock-order stress across threads */
-	volatile int stop = 0;
-	pthread_t th[4];
-	lock_stress_arg_t args[4];
-	for (int i = 0; i < 4; i++) {
-		args[i].idx = i;
-		args[i].stop = &stop;
-		pthread_create(&th[i], NULL, lock_stress_worker, &args[i]);
-	}
-	for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+	verify_reconcile_untrusted_mac_capture();
+	test_snapshot_ipv6_and_empty_restore();
+	run_lock_stress_threads();
 
 	LOCK_CLIENT_LIST();
 	client_list_destroy(client_get_first_client());
@@ -1110,6 +1160,48 @@ test_client_snapshot_and_reconcile_locks(void)
 	unlink(g_mock_nft_capture_path);
 	unlink(g_mock_snapshot_path);
 	reset_test_gateway_config();
+}
+
+static void
+verify_nft_init_and_domain_capture(void)
+{
+	size_t n = 0;
+	char *buf = read_test_file_all(g_mock_nft_capture_path, 65535, &n);
+	EXPECT_TRUE(buf != NULL, "nft_fw_init + domains captured script");
+	if (!buf) return;
+
+	if (strstr(buf, "93.184.216.34") == NULL) {
+		fprintf(stderr, "DEBUG nft_init len=%zu tail=%.500s\n",
+			n, n > 500 ? (buf + n - 500) : buf);
+	}
+	EXPECT_TRUE(strstr(buf, "set_wifidogx_untrust_macs") != NULL &&
+		    strstr(buf, "de:ad:be:ef:00:02") != NULL,
+		    "nft_fw_init populates untrusted macs");
+	EXPECT_TRUE(strstr(buf, "set_wifidogx_trust_domains") != NULL &&
+		    strstr(buf, "93.184.216.34") != NULL,
+		    "IPv4 trusted domain IP added to v4 set");
+	EXPECT_TRUE(strstr(buf, "set_wifidogx_trust_domains_v6") != NULL &&
+		    strstr(buf, "2606:2800:220:1:248:1893:25c8:1946") != NULL,
+		    "IPv6 trusted domain IP added to v6 set");
+	free(buf);
+}
+
+static void
+clear_test_trusted_domains(s_config *cfg)
+{
+	LOCK_DOMAIN();
+	while (cfg->domains_trusted) {
+		t_domain_trusted *d = cfg->domains_trusted;
+		cfg->domains_trusted = d->next;
+		while (d->ips_trusted) {
+			t_ip_trusted *ip = d->ips_trusted;
+			d->ips_trusted = ip->next;
+			free(ip);
+		}
+		free(d->domain);
+		free(d);
+	}
+	UNLOCK_DOMAIN();
 }
 
 /* nft_fw_init(), replace_str(), IPv4/IPv6 domain separation, nft_check_core_rules(NLM_F_ACK) */
@@ -1155,43 +1247,8 @@ test_nft_rules_domains_and_netlink(void)
 	nft_fw_init();
 	nft_fw_set_user_domains_trusted();
 
-	FILE *fp = __real_fopen(g_mock_nft_capture_path, "r");
-	EXPECT_TRUE(fp != NULL, "nft_fw_init + domains captured script");
-	if (fp) {
-		char *buf = calloc(1, 65536);
-		size_t n = buf ? fread(buf, 1, 65535, fp) : 0;
-		if (buf) buf[n] = '\0';
-		fclose(fp);
-		if (!buf || strstr(buf, "93.184.216.34") == NULL) {
-			fprintf(stderr, "DEBUG nft_init len=%zu tail=%.500s\n",
-				n, (buf && n > 500) ? (buf + n - 500) : (buf ? buf : ""));
-		}
-		EXPECT_TRUE(buf && strstr(buf, "set_wifidogx_untrust_macs") != NULL &&
-			    strstr(buf, "de:ad:be:ef:00:02") != NULL,
-			    "nft_fw_init populates untrusted macs");
-		EXPECT_TRUE(buf && strstr(buf, "set_wifidogx_trust_domains") != NULL &&
-			    strstr(buf, "93.184.216.34") != NULL,
-			    "IPv4 trusted domain IP added to v4 set");
-		EXPECT_TRUE(buf && strstr(buf, "set_wifidogx_trust_domains_v6") != NULL &&
-			    strstr(buf, "2606:2800:220:1:248:1893:25c8:1946") != NULL,
-			    "IPv6 trusted domain IP added to v6 set");
-		free(buf);
-	}
-
-	/* Clean up domain */
-	LOCK_DOMAIN();
-	while (cfg->domains_trusted) {
-		t_domain_trusted *d = cfg->domains_trusted;
-		cfg->domains_trusted = d->next;
-		while (d->ips_trusted) {
-			t_ip_trusted *ip = d->ips_trusted;
-			d->ips_trusted = ip->next;
-			free(ip);
-		}
-		free(d->domain);
-		free(d);
-	}
-	UNLOCK_DOMAIN();
+	verify_nft_init_and_domain_capture();
+	clear_test_trusted_domains(cfg);
 
 	/* nft_check_core_rules MUST use NLM_F_ACK (not NLM_F_DUMP) */
 	g_mock_mnl_active = 1;

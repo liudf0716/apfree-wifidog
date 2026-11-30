@@ -81,16 +81,82 @@ copy_local_portal_url(void)
     return portal;
 }
 
+typedef struct {
+    unsigned char ch;
+    const char *js;
+    size_t js_len;
+    const char *html;
+    size_t html_len;
+} redirect_escape_entry_t;
+
+static const redirect_escape_entry_t *
+find_redirect_escape(unsigned char c)
+{
+    static const redirect_escape_entry_t table[] = {
+        { '\'', "\\'",   2, "&#39;",  5 },
+        { '"',  "\\\"",  2, "&quot;", 6 },
+        { '\\', "\\\\",  2, "\\",     1 },
+        { '<',  "\\x3c", 4, "&lt;",   4 },
+        { '>',  "\\x3e", 4, "&gt;",   4 },
+        { '&',  "&",     1, "&amp;",  5 },
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (table[i].ch == c) {
+            return &table[i];
+        }
+    }
+    return NULL;
+}
+
+static void
+append_redirect_escaped(unsigned char c, char **jdst, char **hdst, char **rdst)
+{
+    if (*rdst) {
+        *(*rdst)++ = (char)c;
+    }
+    const redirect_escape_entry_t *esc = find_redirect_escape(c);
+    if (*jdst) {
+        if (esc) {
+            memcpy(*jdst, esc->js, esc->js_len);
+            *jdst += esc->js_len;
+        } else {
+            *(*jdst)++ = (char)c;
+        }
+    }
+    if (*hdst) {
+        if (esc) {
+            memcpy(*hdst, esc->html, esc->html_len);
+            *hdst += esc->html_len;
+        } else {
+            *(*hdst)++ = (char)c;
+        }
+    }
+}
+
+static char *
+alloc_optional_escape_buf(char **out_ptr, size_t size, int *alloc_err)
+{
+    if (!out_ptr) {
+        return NULL;
+    }
+    char *buf = malloc(size);
+    if (!buf) {
+        *alloc_err = 1;
+    }
+    return buf;
+}
+
 static int
 escape_redirect_url(const char *url, char **js_out, char **html_out, char **hdr_out)
 {
     if (!url) url = "";
     size_t url_len = strlen(url);
+    int alloc_err = 0;
 
-    char *js_url = js_out ? malloc(url_len * 4 + 1) : NULL;
-    char *html_url = html_out ? malloc(url_len * 6 + 1) : NULL;
-    char *hdr_url = hdr_out ? malloc(url_len + 1) : NULL;
-    if ((js_out && !js_url) || (html_out && !html_url) || (hdr_out && !hdr_url)) {
+    char *js_url = alloc_optional_escape_buf(js_out, url_len * 4 + 1, &alloc_err);
+    char *html_url = alloc_optional_escape_buf(html_out, url_len * 6 + 1, &alloc_err);
+    char *hdr_url = alloc_optional_escape_buf(hdr_out, url_len + 1, &alloc_err);
+    if (alloc_err) {
         free(js_url);
         free(html_url);
         free(hdr_url);
@@ -103,50 +169,22 @@ escape_redirect_url(const char *url, char **js_out, char **html_out, char **hdr_
 
     for (const char *src = url; *src; src++) {
         unsigned char c = (unsigned char)*src;
-        if (c < 0x20 || c == 0x7f) {
-            continue;
-        }
-        if (rdst) {
-            *rdst++ = (char)c;
-        }
-        switch (c) {
-            case '\'':
-                if (jdst) { *jdst++ = '\\'; *jdst++ = '\''; }
-                if (hdst) { memcpy(hdst, "&#39;", 5); hdst += 5; }
-                break;
-            case '"':
-                if (jdst) { *jdst++ = '\\'; *jdst++ = '"'; }
-                if (hdst) { memcpy(hdst, "&quot;", 6); hdst += 6; }
-                break;
-            case '\\':
-                if (jdst) { *jdst++ = '\\'; *jdst++ = '\\'; }
-                if (hdst) { *hdst++ = '\\'; }
-                break;
-            case '<':
-                if (jdst) { memcpy(jdst, "\\x3c", 4); jdst += 4; }
-                if (hdst) { memcpy(hdst, "&lt;", 4); hdst += 4; }
-                break;
-            case '>':
-                if (jdst) { memcpy(jdst, "\\x3e", 4); jdst += 4; }
-                if (hdst) { memcpy(hdst, "&gt;", 4); hdst += 4; }
-                break;
-            case '&':
-                if (jdst) { *jdst++ = '&'; }
-                if (hdst) { memcpy(hdst, "&amp;", 5); hdst += 5; }
-                break;
-            default:
-                if (jdst) { *jdst++ = (char)c; }
-                if (hdst) { *hdst++ = (char)c; }
-                break;
+        if (c >= 0x20 && c != 0x7f) {
+            append_redirect_escaped(c, &jdst, &hdst, &rdst);
         }
     }
-    if (jdst) *jdst = '\0';
-    if (hdst) *hdst = '\0';
-    if (rdst) *rdst = '\0';
-
-    if (js_out) *js_out = js_url;
-    if (html_out) *html_out = html_url;
-    if (hdr_out) *hdr_out = hdr_url;
+    if (jdst) {
+        *jdst = '\0';
+        *js_out = js_url;
+    }
+    if (hdst) {
+        *hdst = '\0';
+        *html_out = html_url;
+    }
+    if (rdst) {
+        *rdst = '\0';
+        *hdr_out = hdr_url;
+    }
     return 0;
 }
 

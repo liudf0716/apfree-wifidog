@@ -9,7 +9,11 @@
 #include "debug.h"
 #include "conf.h"
 #include "api_handlers_internal.h"
+#include <fcntl.h>
 #include <limits.h>
+#include <spawn.h>
+
+extern char **environ;
 
 // Forward declaration of ws_send function (will be implemented in ws_thread.c)
 extern void ws_send(struct evbuffer *buf, const char *msg, const size_t len, int frame_type);
@@ -431,46 +435,14 @@ json_object *api_generate_req_id(void)
  * @param value Value to set
  * @return 0 on success, -1 on error
  */
-int run_command_capture(const char *cmd, char **out_str, int *exit_status)
+static int read_fd_all(int fd, char **out_buf)
 {
-    if (!cmd) return -1;
-
-    int pipefd[2];
-    if (pipe(pipefd) < 0) {
-        debug(LOG_ERR, "run_command_capture: pipe failed for '%s': %s", cmd, strerror(errno));
-        return -1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        debug(LOG_ERR, "run_command_capture: fork failed for '%s': %s", cmd, strerror(errno));
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
-    }
-
-    if (pid == 0) {
-        const char *argv[] = {"sh", "-c", cmd, NULL};
-        close(pipefd[0]);
-        if (pipefd[1] != STDOUT_FILENO) {
-            if (dup2(pipefd[1], STDOUT_FILENO) < 0) {
-                _exit(127);
-            }
-            close(pipefd[1]);
-        }
-        execvp("/bin/sh", (char *const *)argv);
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-
     char *buf = NULL;
     size_t buf_len = 0;
     char tmp[512];
-    int read_failed = 0;
 
     for (;;) {
-        ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+        ssize_t n = read(fd, tmp, sizeof(tmp));
         if (n == 0) {
             break;
         }
@@ -478,65 +450,145 @@ int run_command_capture(const char *cmd, char **out_str, int *exit_status)
             if (errno == EINTR) {
                 continue;
             }
-            read_failed = 1;
-            break;
+            free(buf);
+            return -1;
         }
         char *newb = realloc(buf, buf_len + (size_t)n + 1);
         if (!newb) {
             free(buf);
-            buf = NULL;
-            read_failed = 1;
             debug(LOG_ERR, "run_command_capture: memory allocation failed");
-            break;
+            return -1;
         }
         buf = newb;
         memcpy(buf + buf_len, tmp, (size_t)n);
         buf_len += (size_t)n;
         buf[buf_len] = '\0';
     }
-    close(pipefd[0]);
 
+    *out_buf = buf;
+    return 0;
+}
+
+static int wait_child_exit_status(pid_t pid, const char *label, int *exit_status)
+{
     int status = 0;
     pid_t wrc;
     do {
         wrc = waitpid(pid, &status, 0);
     } while (wrc < 0 && errno == EINTR);
 
-    if (read_failed) {
-        free(buf);
-        return -1;
-    }
-
     if (wrc < 0) {
-        free(buf);
-        debug(LOG_ERR, "run_command_capture: waitpid failed for '%s': %s", cmd, strerror(errno));
+        debug(LOG_ERR, "run_command_capture: waitpid failed for '%s': %s", label, strerror(errno));
         return -1;
     }
 
-    int rc;
+    int rc = -1;
     if (WIFEXITED(status)) {
         rc = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
         rc = 128 + WTERMSIG(status);
-    } else {
-        rc = -1;
     }
-
-    if (exit_status) *exit_status = rc;
-    if (out_str) {
-        if (buf) {
-            *out_str = buf;
-        } else {
-            *out_str = strdup("");
-            if (!*out_str) {
-                return -1;
-            }
-        }
-    } else {
-        free(buf);
+    if (exit_status) {
+        *exit_status = rc;
     }
-
     return 0;
+}
+
+static int setup_spawn_pipe_actions(posix_spawn_file_actions_t *actions,
+                                    int pipefd[2], int redirect_stderr_null)
+{
+    if (posix_spawn_file_actions_init(actions) != 0) {
+        return -1;
+    }
+    int err = posix_spawn_file_actions_addclose(actions, pipefd[0]);
+    if (err == 0 && pipefd[1] != STDOUT_FILENO) {
+        err = posix_spawn_file_actions_adddup2(actions, pipefd[1], STDOUT_FILENO);
+        if (err == 0) {
+            err = posix_spawn_file_actions_addclose(actions, pipefd[1]);
+        }
+    }
+    if (err == 0 && redirect_stderr_null) {
+        err = posix_spawn_file_actions_addopen(actions, STDERR_FILENO,
+                                               "/dev/null", O_WRONLY, 0);
+    }
+    if (err != 0) {
+        posix_spawn_file_actions_destroy(actions);
+        return -1;
+    }
+    return 0;
+}
+
+static int assign_capture_output(char *buf, char **out_str)
+{
+    if (!out_str) {
+        free(buf);
+        return 0;
+    }
+    if (!buf) {
+        buf = strdup("");
+        if (!buf) {
+            return -1;
+        }
+    }
+    *out_str = buf;
+    return 0;
+}
+
+static int run_spawn_capture(const char *exec_path, const char *const argv[],
+                             int use_path, int redirect_stderr_null,
+                             char **out_str, int *exit_status)
+{
+    int pipefd[2];
+    if (pipe(pipefd) < 0) {
+        debug(LOG_ERR, "run_command_capture: pipe failed for '%s': %s", exec_path, strerror(errno));
+        return -1;
+    }
+
+    posix_spawn_file_actions_t actions;
+    if (setup_spawn_pipe_actions(&actions, pipefd, redirect_stderr_null) != 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+
+    pid_t pid = 0;
+    int spawn_err = use_path
+        ? posix_spawnp(&pid, exec_path, &actions, NULL, (char *const *)argv, environ)
+        : posix_spawn(&pid, exec_path, &actions, NULL, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+
+    if (spawn_err != 0) {
+        debug(LOG_ERR, "run_command_capture: posix_spawn failed for '%s': %s",
+              exec_path, strerror(spawn_err));
+        close(pipefd[0]);
+        return -1;
+    }
+
+    char *buf = NULL;
+    int read_rc = read_fd_all(pipefd[0], &buf);
+    close(pipefd[0]);
+    int wait_rc = wait_child_exit_status(pid, exec_path, exit_status);
+    if (read_rc != 0 || wait_rc != 0) {
+        free(buf);
+        return -1;
+    }
+
+    return assign_capture_output(buf, out_str);
+}
+
+int run_argv_capture(const char *const argv[], int redirect_stderr_null,
+                     char **out_str, int *exit_status)
+{
+    if (!argv || !argv[0]) return -1;
+    return run_spawn_capture(argv[0], argv, 1, redirect_stderr_null, out_str, exit_status);
+}
+
+int run_command_capture(const char *cmd, char **out_str, int *exit_status)
+{
+    if (!cmd) return -1;
+    const char *argv[] = {"sh", "-c", cmd, NULL};
+    return run_spawn_capture("/bin/sh", argv, 0, 0, out_str, exit_status);
 }
 
 /* System/Firmware handlers moved to api_handlers_sys.c */

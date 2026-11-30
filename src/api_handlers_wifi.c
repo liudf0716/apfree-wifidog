@@ -363,25 +363,113 @@ void handle_get_wifi_info_request(json_object *j_req, api_transport_context_t *t
 
 static char *select_radio_by_band(const char *band_pref);
 
-void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *transport) {
-    const char *band = "2g";
+static void wifi_copy_json_str(json_object *src, json_object *dst, const char *key) {
+    json_object *tmp = NULL;
+    if (json_object_object_get_ex(src, key, &tmp) && json_object_is_type(tmp, json_type_string)) {
+        json_object_object_add(dst, key, json_object_new_string(json_object_get_string(tmp)));
+    }
+}
+
+static void wifi_copy_json_int(json_object *src, json_object *dst,
+                               const char *src_key, const char *dst_key) {
+    json_object *tmp = NULL;
+    if (json_object_object_get_ex(src, src_key, &tmp) && json_object_is_type(tmp, json_type_int)) {
+        json_object_object_add(dst, dst_key, json_object_new_int(json_object_get_int(tmp)));
+    }
+}
+
+static void wifi_copy_json_array(json_object *src, json_object *dst, const char *key) {
+    json_object *tmp = NULL;
+    if (json_object_object_get_ex(src, key, &tmp) && json_object_is_type(tmp, json_type_array)) {
+        json_object_object_add(dst, key, json_object_get(tmp));
+    }
+}
+
+static void wifi_append_scan_entry(json_object *j_networks, json_object *entry) {
+    if (!entry || !json_object_is_type(entry, json_type_object)) return;
+
+    json_object *j_net = json_object_new_object();
+    wifi_copy_json_str(entry, j_net, "ssid");
+    wifi_copy_json_str(entry, j_net, "bssid");
+    wifi_copy_json_int(entry, j_net, "band", "band");
+    wifi_copy_json_int(entry, j_net, "channel", "channel");
+    wifi_copy_json_int(entry, j_net, "mhz", "mhz");
+    wifi_copy_json_int(entry, j_net, "signal", "signal_dbm");
+    wifi_copy_json_int(entry, j_net, "quality", "quality");
+
+    json_object *j_enc = NULL;
+    if (json_object_object_get_ex(entry, "encryption", &j_enc) &&
+        json_object_is_type(j_enc, json_type_object)) {
+        json_object *j_enc_out = json_object_new_object();
+        json_object *jen = NULL;
+        if (json_object_object_get_ex(j_enc, "enabled", &jen) &&
+            json_object_is_type(jen, json_type_boolean)) {
+            json_object_object_add(j_enc_out, "enabled",
+                                   json_object_new_boolean(json_object_get_boolean(jen)));
+        }
+        wifi_copy_json_array(j_enc, j_enc_out, "wpa");
+        wifi_copy_json_array(j_enc, j_enc_out, "authentication");
+        wifi_copy_json_array(j_enc, j_enc_out, "ciphers");
+        json_object_object_add(j_net, "encryption", j_enc_out);
+    }
+
+    json_object_array_add(j_networks, j_net);
+}
+
+static void wifi_send_scan_ok(api_transport_context_t *transport, json_object *j_response,
+                              json_object *j_data, json_object *j_networks) {
+    if (j_data) {
+        json_object_object_add(j_data, "networks", j_networks);
+    } else {
+        json_object_put(j_networks);
+    }
+    api_response_set_success(j_response, "OK");
+    json_object *j_fd = json_object_new_object();
+    json_object_object_add(j_fd, "networks",
+                           json_object_new_string("Array of network objects found by scan"));
+    json_object_object_add(j_response, "field_descriptions", j_fd);
+    send_json_response(transport, j_response);
+    json_object_put(j_response);
+}
+
+static char *wifi_run_iwinfo_scan(const char *device) {
+    json_object *j_scan_req = json_object_new_object();
+    if (!j_scan_req) return NULL;
+
+    json_object_object_add(j_scan_req, "device", json_object_new_string(device));
+    const char *scan_argv[] = {
+        "ubus", "call", "iwinfo", "scan",
+        json_object_to_json_string_ext(j_scan_req, JSON_C_TO_STRING_PLAIN),
+        NULL
+    };
+    char *out = NULL;
+    int rc = run_argv_capture(scan_argv, 1, &out, NULL);
+    json_object_put(j_scan_req);
+    if (rc != 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static const char *wifi_extract_scan_band(json_object *j_req) {
     json_object *j_band = json_object_object_get(j_req, "band");
     if (j_band && json_object_is_type(j_band, json_type_string)) {
         const char *b = json_object_get_string(j_band);
-        if (b && (strcmp(b, "5g") == 0 || strcmp(b, "2g") == 0)) band = b;
+        if (b && (strcmp(b, "5g") == 0 || strcmp(b, "2g") == 0)) return b;
     }
+    return "2g";
+}
 
+void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *transport) {
+    const char *band = wifi_extract_scan_band(j_req);
     json_object *j_response = api_response_new("scan_wifi_response");
     json_object *j_data = api_response_get_data(j_response);
     json_object *j_networks = json_object_new_array();
 
-    /* Use ubus to perform scan and return JSON results.
-     * Select radio dynamically via select_radio_by_band(); fall back to
-     * legacy names when not available.
-     */
+    /* Select radio dynamically via select_radio_by_band(); fall back to legacy names. */
     char *device = select_radio_by_band(band);
     if (!device) {
-        /* Fallback should map 5g->radio1 and 2g->radio0 on common OpenWrt layouts. */
         device = strdup(strcmp(band, "5g") == 0 ? "radio1" : "radio0");
     }
     if (!device) {
@@ -391,72 +479,27 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
         json_object_put(j_response);
         return;
     }
-    debug(LOG_INFO, "scan_wifi: requested band=%s, selected device=%s", band, device ? device : "(null)");
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "ubus call iwinfo scan '{\"device\":\"%s\"}' 2>/dev/null", device);
 
-    FILE *sfp = popen(cmd, "r");
-    if (!sfp) {
-        api_response_set_error(j_response, 3000, "Failed to invoke ubus iwinfo scan");
-        if (device) free(device);
-        send_json_response(transport, j_response);
-        json_object_put(j_networks);
-        json_object_put(j_response);
-        return;
-    }
-
-    // Read entire output into buffer
-    size_t out_len = 0;
-    size_t buf_size = 4096;
-    char *out = malloc(buf_size);
+    debug(LOG_INFO, "scan_wifi: requested band=%s, selected device=%s", band, device);
+    char *out = wifi_run_iwinfo_scan(device);
+    free(device);
     if (!out) {
-        pclose(sfp);
-        if (device) free(device);
-        api_response_set_error(j_response, 3000, "Memory allocation failed");
+        api_response_set_error(j_response, 3000, "Failed to invoke ubus iwinfo scan");
         send_json_response(transport, j_response);
         json_object_put(j_networks);
         json_object_put(j_response);
         return;
     }
-    out[0] = '\0';
-    char chunk[1024];
-    while (fgets(chunk, sizeof(chunk), sfp) != NULL) {
-        size_t chunk_len = strlen(chunk);
-        if (out_len + chunk_len + 1 > buf_size) {
-            buf_size = (out_len + chunk_len + 1) * 2;
-            char *n = realloc(out, buf_size);
-            if (!n) break;
-            out = n;
-        }
-        memcpy(out + out_len, chunk, chunk_len);
-        out_len += chunk_len;
-        out[out_len] = '\0';
-    }
-    pclose(sfp);
 
-    if (out_len == 0) {
+    if (out[0] == '\0') {
         free(out);
-        if (device) free(device);
-        if (j_data) {
-            json_object_object_add(j_data, "networks", j_networks);
-        } else {
-            json_object_put(j_networks);
-        }
-        api_response_set_success(j_response, "OK");
-        json_object *j_fd_empty = json_object_new_object();
-        json_object_object_add(j_fd_empty, "networks", json_object_new_string("Array of network objects found by scan"));
-        json_object_object_add(j_response, "field_descriptions", j_fd_empty);
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        wifi_send_scan_ok(transport, j_response, j_data, j_networks);
         return;
     }
 
-    // Parse JSON output from ubus
-    json_object *j_scan = NULL;
-    j_scan = json_tokener_parse(out);
+    json_object *j_scan = json_tokener_parse(out);
     free(out);
     if (!j_scan) {
-        if (device) free(device);
         api_response_set_error(j_response, 3000, "Failed to parse ubus iwinfo JSON output");
         send_json_response(transport, j_response);
         json_object_put(j_networks);
@@ -465,79 +508,16 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
     }
 
     json_object *j_results = NULL;
-    if (json_object_object_get_ex(j_scan, "results", &j_results) && json_object_is_type(j_results, json_type_array)) {
+    if (json_object_object_get_ex(j_scan, "results", &j_results) &&
+        json_object_is_type(j_results, json_type_array)) {
         size_t n = json_object_array_length(j_results);
         for (size_t i = 0; i < n; i++) {
-            json_object *entry = json_object_array_get_idx(j_results, i);
-            if (!entry || !json_object_is_type(entry, json_type_object)) continue;
-
-            json_object *j_net = json_object_new_object();
-            json_object *tmp = NULL;
-
-            if (json_object_object_get_ex(entry, "ssid", &tmp) && json_object_is_type(tmp, json_type_string))
-                json_object_object_add(j_net, "ssid", json_object_new_string(json_object_get_string(tmp)));
-
-            if (json_object_object_get_ex(entry, "bssid", &tmp) && json_object_is_type(tmp, json_type_string))
-                json_object_object_add(j_net, "bssid", json_object_new_string(json_object_get_string(tmp)));
-
-            if (json_object_object_get_ex(entry, "band", &tmp) && json_object_is_type(tmp, json_type_int))
-                json_object_object_add(j_net, "band", json_object_new_int(json_object_get_int(tmp)));
-
-            if (json_object_object_get_ex(entry, "channel", &tmp) && json_object_is_type(tmp, json_type_int))
-                json_object_object_add(j_net, "channel", json_object_new_int(json_object_get_int(tmp)));
-
-            if (json_object_object_get_ex(entry, "mhz", &tmp) && json_object_is_type(tmp, json_type_int))
-                json_object_object_add(j_net, "mhz", json_object_new_int(json_object_get_int(tmp)));
-
-            if (json_object_object_get_ex(entry, "signal", &tmp) && json_object_is_type(tmp, json_type_int))
-                json_object_object_add(j_net, "signal_dbm", json_object_new_int(json_object_get_int(tmp)));
-
-            if (json_object_object_get_ex(entry, "quality", &tmp) && json_object_is_type(tmp, json_type_int))
-                json_object_object_add(j_net, "quality", json_object_new_int(json_object_get_int(tmp)));
-
-            // encryption object
-            json_object *j_enc = NULL;
-            if (json_object_object_get_ex(entry, "encryption", &j_enc) && json_object_is_type(j_enc, json_type_object)) {
-                json_object *j_enc_out = json_object_new_object();
-                json_object *jen = NULL;
-                if (json_object_object_get_ex(j_enc, "enabled", &jen) && json_object_is_type(jen, json_type_boolean))
-                    json_object_object_add(j_enc_out, "enabled", json_object_new_boolean(json_object_get_boolean(jen)));
-
-                // wpa array
-                if (json_object_object_get_ex(j_enc, "wpa", &jen) && json_object_is_type(jen, json_type_array)) {
-                    json_object_object_add(j_enc_out, "wpa", json_object_get(jen));
-                }
-
-                if (json_object_object_get_ex(j_enc, "authentication", &jen) && json_object_is_type(jen, json_type_array)) {
-                    json_object_object_add(j_enc_out, "authentication", json_object_get(jen));
-                }
-
-                if (json_object_object_get_ex(j_enc, "ciphers", &jen) && json_object_is_type(jen, json_type_array)) {
-                    json_object_object_add(j_enc_out, "ciphers", json_object_get(jen));
-                }
-
-                json_object_object_add(j_net, "encryption", j_enc_out);
-            }
-
-            json_object_array_add(j_networks, j_net);
+            wifi_append_scan_entry(j_networks, json_object_array_get_idx(j_results, i));
         }
     }
 
     json_object_put(j_scan);
-
-    if (j_data) {
-        json_object_object_add(j_data, "networks", j_networks);
-    } else {
-        json_object_put(j_networks);
-    }
-    api_response_set_success(j_response, "OK");
-    /* Describe fields */
-    json_object *j_fd = json_object_new_object();
-    json_object_object_add(j_fd, "networks", json_object_new_string("Array of network objects found by scan"));
-    json_object_object_add(j_response, "field_descriptions", j_fd);
-    send_json_response(transport, j_response);
-    json_object_put(j_response);
-    if (device) free(device);
+    wifi_send_scan_ok(transport, j_response, j_data, j_networks);
 }
 
 /*
@@ -653,25 +633,12 @@ static int remove_wwan_interface(void) {
 static char *select_radio_by_band(const char *band_pref) {
     debug(LOG_DEBUG, "select_radio_by_band: start, band_pref=%s", band_pref ? band_pref : "(null)");
     // Try ubus call network.wireless status
-    FILE *fp = popen("ubus call network.wireless status 2>/dev/null", "r");
-    if (!fp) return NULL;
-    size_t buf_size = 4096, len = 0; char *out = malloc(buf_size);
-    if (!out) { pclose(fp); return NULL; }
-    out[0] = '\0';
-    char chunk[1024];
-    while (fgets(chunk, sizeof(chunk), fp) != NULL) {
-        size_t cl = strlen(chunk);
-        if (len + cl + 1 > buf_size) {
-            buf_size = (len + cl + 1) * 2;
-            char *n = realloc(out, buf_size);
-            if (!n) break;
-            out = n;
-        }
-        memcpy(out + len, chunk, cl);
-        len += cl; out[len] = '\0';
+    char *out = NULL;
+    const char *status_argv[] = {"ubus", "call", "network.wireless", "status", NULL};
+    if (run_argv_capture(status_argv, 1, &out, NULL) != 0 || !out || out[0] == '\0') {
+        free(out);
+        return NULL;
     }
-    pclose(fp);
-    if (len == 0) { free(out); return NULL; }
 
     json_object *j = json_tokener_parse(out);
     free(out);
@@ -1283,13 +1250,11 @@ void handle_set_wifi_info_request(json_object *j_req, api_transport_context_t *t
 
     if (success) {
         // Reload wifi to apply changes
-        FILE *reload_fp = popen("wifi reload", "r");
-        if (reload_fp == NULL) {
+        const char *reload_argv[] = {"wifi", "reload", NULL};
+        if (run_argv_capture(reload_argv, 0, NULL, NULL) != 0) {
             debug(LOG_ERR, "Failed to run reload commands");
             api_response_set_error(j_response, 3000, "Failed to reload services");
         } else {
-            pclose(reload_fp);
-
             if (j_resp_data) {
                 json_object_object_add(j_resp_data, "reloaded", json_object_new_boolean(true));
             }
