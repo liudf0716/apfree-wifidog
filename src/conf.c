@@ -124,6 +124,7 @@ typedef enum {
 	oEnableRemoteShell,
 	oEnablePrivilegedOps,
 	oPrivilegedOpsSecret,
+	oTlsInsecure,
 } OpCodes;
 
 /** @internal
@@ -216,6 +217,7 @@ static const struct {
 	"enableremoteshell", oEnableRemoteShell}, {
 	"enableprivilegedops", oEnablePrivilegedOps}, {
 	"privilegedopssecret", oPrivilegedOpsSecret}, {
+	"tlsinsecure", oTlsInsecure}, {
 	NULL, oBadOption},
 };
 
@@ -393,6 +395,7 @@ void config_init(void)
 	config.enable_remote_shell     = 0;
 	config.enable_privileged_ops   = 0;
 	config.privileged_ops_secret   = NULL;
+	config.tls_insecure            = 0;
 
 	// Initialize device info
 	config.device_info = NULL;
@@ -1333,6 +1336,12 @@ config_read()
 						config.privileged_ops_secret = safe_strdup(p1);
 					}
 					break;
+				case oTlsInsecure: {
+					int val = parse_boolean_value(p1);
+					if (val >= 0)
+						config.tls_insecure = (short)val;
+					break;
+				}
 				case oDeviceID:
 					if(config.device_id) free(config.device_id);
 					config.device_id = safe_strdup(p1);

@@ -173,7 +173,8 @@ test_mqtt_tls_verification_config(void)
 	cfg->mqtt_server = &srv;
 	cfg->device_id = safe_strdup("mqtt-tls-dev");
 
-	/* Default MQTTS -> verified */
+	/* Default tls_insecure = 0 -> verified */
+	cfg->tls_insecure = 0;
 	g_tls_set_calls = 0;
 	g_tls_insecure_calls = 0;
 	g_last_tls_insecure = true;
@@ -182,6 +183,16 @@ test_mqtt_tls_verification_config(void)
 	EXPECT_EQ_INT(g_tls_insecure_calls, 1, "mosquitto_tls_insecure_set called");
 	EXPECT_TRUE(g_last_tls_insecure == false, "MQTTS enforces certificate verification by default (insecure=false)");
 
+	/* Explicit tls_insecure = 1 -> compat bypass */
+	cfg->tls_insecure = 1;
+	g_tls_set_calls = 0;
+	g_tls_insecure_calls = 0;
+	g_last_tls_insecure = false;
+	thread_mqtt(cfg);
+	EXPECT_EQ_INT(g_tls_set_calls, 1, "mosquitto_tls_set called with tls_insecure=1");
+	EXPECT_TRUE(g_last_tls_insecure == true, "MQTTS propagates tls_insecure=1");
+
+	cfg->tls_insecure = 0;
 	cfg->mqtt_server = NULL;
 	free(cfg->device_id);
 	cfg->device_id = NULL;

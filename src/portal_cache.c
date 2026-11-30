@@ -12,12 +12,10 @@
 #include "wd_util.h"
 #include "debug.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
-#include <openssl/x509v3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -736,41 +734,21 @@ portal_cache_dispatch_request(download_context_t *ctx)
     struct evhttp_connection *evcon = NULL;
 
     if (ctx->is_https) {
-        SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
-        if (!ssl_ctx)
-            goto fail;
-        SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
-        SSL_CTX_set_default_verify_paths(ssl_ctx);
-        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
+        int insecure = 0;
+        LOCK_CONFIG();
+        insecure = config_get_config()->tls_insecure;
+        UNLOCK_CONFIG();
 
+        SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());
+        if (!ssl_ctx || wd_ssl_ctx_setup_client(ssl_ctx, NULL, insecure) != 0) {
+            if (ssl_ctx) SSL_CTX_free(ssl_ctx);
+            goto fail;
+        }
         SSL *ssl = SSL_new(ssl_ctx);
-        if (!ssl) {
+        if (!ssl || wd_ssl_setup_host_verify(ssl, ctx->host, insecure) != 0) {
+            if (ssl) SSL_free(ssl);
             SSL_CTX_free(ssl_ctx);
             goto fail;
-        }
-        struct in_addr addr4;
-        struct in6_addr addr6;
-        int is_ip = (inet_pton(AF_INET, ctx->host, &addr4) == 1 ||
-                     inet_pton(AF_INET6, ctx->host, &addr6) == 1);
-        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-        if (!param) {
-            SSL_free(ssl);
-            SSL_CTX_free(ssl_ctx);
-            goto fail;
-        }
-        if (!is_ip) {
-            if (!SSL_set_tlsext_host_name(ssl, ctx->host) ||
-                X509_VERIFY_PARAM_set1_host(param, ctx->host, 0) != 1) {
-                SSL_free(ssl);
-                SSL_CTX_free(ssl_ctx);
-                goto fail;
-            }
-        } else {
-            if (X509_VERIFY_PARAM_set1_ip_asc(param, ctx->host) != 1) {
-                SSL_free(ssl);
-                SSL_CTX_free(ssl_ctx);
-                goto fail;
-            }
         }
         struct bufferevent *bev = bufferevent_openssl_socket_new(
             ctx->dl_base, -1, ssl, BUFFEREVENT_SSL_CONNECTING,

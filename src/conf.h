@@ -295,6 +295,7 @@ typedef struct {
 	short enable_remote_shell; /* 1, allow MQTT/WS shell op (off by default) */
 	short enable_privileged_ops; /* 1, allow OTA/reboot/network-change APIs */
 	char *privileged_ops_secret; /* local secret required to toggle privileged ops */
+	short tls_insecure; /* 1, disable outbound TLS peer/host verification for compat (default 0) */
 	char *ttl_values; /* ttl values */
 	char *anti_nat_permit_macs; /* anti nat permit mac */
 

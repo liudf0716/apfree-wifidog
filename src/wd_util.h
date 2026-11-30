@@ -10,6 +10,7 @@
 #include "conf.h"
 #include "client_list.h"
 #include "uci_helper.h"
+#include <openssl/ssl.h>
 
 /*  arp_flags and at_flags field values */
 #define ATF_INUSE   0x01    /* entry in use */
@@ -163,5 +164,23 @@ struct sys_info {
 };
 
 void get_sys_info(struct sys_info *info);
+
+/**
+ * @brief Configure an outbound SSL_CTX for TLS peer certificate verification.
+ * @param ctx SSL_CTX to configure
+ * @param cafile Optional CA bundle path (NULL uses system CA store)
+ * @param insecure Non-zero disables verification for compatibility (default 0)
+ * @return 0 on success, -1 on error
+ */
+int wd_ssl_ctx_setup_client(SSL_CTX *ctx, const char *cafile, int insecure);
+
+/**
+ * @brief Configure SNI and hostname/IP SAN verification on an outbound SSL handle.
+ * @param ssl SSL connection handle
+ * @param host Peer hostname or IP address literal
+ * @param insecure Non-zero disables verification for compatibility (default 0)
+ * @return 0 on success, -1 on error
+ */
+int wd_ssl_setup_host_verify(SSL *ssl, const char *host, int insecure);
 
 #endif /* _WD_UTIL_H_ */
