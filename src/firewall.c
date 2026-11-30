@@ -742,6 +742,110 @@ fw_client_operation(int operation, t_client *p1)
  *           it can't be free here
  *  
  */ 
+typedef struct {
+	int apply;
+	char ip4[INET6_ADDRSTRLEN];
+	char ip6[INET6_ADDRSTRLEN];
+	char mac[32];
+} fw_qos_target_t;
+
+static void
+fw_capture_qos_target_locked(const t_authresponse *authresponse, const t_client *tmp_c,
+                             fw_qos_target_t *qos)
+{
+	if (!authresponse->qos_present ||
+	    (authresponse->qos_downrate_bps <= 0 && authresponse->qos_uprate_bps <= 0)) {
+		return;
+	}
+	qos->apply = 1;
+	if (tmp_c->ip) snprintf(qos->ip4, sizeof(qos->ip4), "%s", tmp_c->ip);
+	if (tmp_c->ip6) snprintf(qos->ip6, sizeof(qos->ip6), "%s", tmp_c->ip6);
+	if (tmp_c->mac) snprintf(qos->mac, sizeof(qos->mac), "%s", tmp_c->mac);
+}
+
+static void
+fw_handle_auth_allowed_locked(const t_authresponse *authresponse, t_client *tmp_c,
+                              t_client **dup_out, int *need_fw_op, int *op_code,
+                              fw_qos_target_t *qos)
+{
+	if (tmp_c->fw_connection_state != FW_MARK_KNOWN) {
+		debug(LOG_INFO, "%s - Access has changed to allowed, refreshing firewall and clearing counters",
+		      tmp_c->ip);
+		if (tmp_c->fw_connection_state != FW_MARK_PROBATION) {
+			tmp_c->counters.incoming_bytes = 0;
+			tmp_c->counters.outgoing_bytes = 0;
+		} else {
+			debug(LOG_INFO,
+			      "%s - Skipped clearing counters after all, the user was previously in validation",
+			      tmp_c->ip);
+		}
+		*dup_out = client_dup(tmp_c);
+		tmp_c->fw_connection_state = FW_MARK_KNOWN;
+		*need_fw_op = 1;
+		*op_code = AUTH_ALLOWED;
+	}
+	/* counters_v2 may refresh channel QoS (only if explicit non-zero limits are provided) */
+	fw_capture_qos_target_locked(authresponse, tmp_c, qos);
+}
+
+static void
+fw_process_authcode_locked(const t_authresponse *authresponse, t_client *tmp_c,
+                           t_client **dup_out, int *need_fw_op, int *op_code,
+                           fw_qos_target_t *qos)
+{
+	switch (authresponse->authcode) {
+	case AUTH_DENIED:
+		debug(LOG_NOTICE, "%s - Denied. Removing client and firewall rules", tmp_c->ip);
+		*dup_out = client_dup(tmp_c);
+		client_list_delete(tmp_c);
+		*need_fw_op = 1;
+		*op_code = AUTH_DENIED;
+		break;
+
+	case AUTH_VALIDATION_FAILED:
+		debug(LOG_NOTICE, "%s - Validation timeout, now denied. Removing client and firewall rules",
+		      tmp_c->ip);
+		*dup_out = client_dup(tmp_c);
+		client_list_delete(tmp_c);
+		*need_fw_op = 1;
+		*op_code = AUTH_VALIDATION_FAILED;
+		break;
+
+	case AUTH_ALLOWED:
+		fw_handle_auth_allowed_locked(authresponse, tmp_c, dup_out, need_fw_op, op_code, qos);
+		break;
+
+	case AUTH_VALIDATION:
+		debug(LOG_INFO, "%s - User in validation period", tmp_c->ip);
+		break;
+
+	case AUTH_ERROR:
+		debug(LOG_WARNING, "Error communicating with auth server - leaving %s as-is for now", tmp_c->ip);
+		break;
+
+	default:
+		debug(LOG_ERR, "I do not know about authentication code %d", authresponse->authcode);
+		break;
+	}
+}
+
+static void
+fw_apply_qos_unlocked(const t_authresponse *authresponse, const fw_qos_target_t *qos)
+{
+	if (!qos->apply) {
+		return;
+	}
+	if (aw_bpf_qos_apply_client(qos->ip4[0] ? qos->ip4 : NULL,
+				    qos->ip6[0] ? qos->ip6 : NULL,
+				    authresponse->qos_downrate_bps,
+				    authresponse->qos_uprate_bps) < 0) {
+		debug(LOG_WARNING,
+		      "bpf_qos apply failed on counters sync ip=%s mac=%s",
+		      qos->ip4[0] ? qos->ip4 : "N/A",
+		      qos->mac[0] ? qos->mac : "N/A");
+	}
+}
+
 void
 fw_client_process_from_authserver_response(t_authresponse *authresponse, t_client *p1)
 {
@@ -749,10 +853,8 @@ fw_client_process_from_authserver_response(t_authresponse *authresponse, t_clien
 	t_client *dup = NULL;
 	int need_fw_op = 0;
 	int op_code = 0;
-	int apply_qos = 0;
-	char qos_ip4[INET6_ADDRSTRLEN] = {0};
-	char qos_ip6[INET6_ADDRSTRLEN] = {0};
-	char qos_mac[32] = {0};
+	fw_qos_target_t qos;
+	memset(&qos, 0, sizeof(qos));
 	assert(p1 != NULL);
 
 	LOCK_CLIENT_LIST();
@@ -764,66 +866,8 @@ fw_client_process_from_authserver_response(t_authresponse *authresponse, t_clien
 	}
 
 	if (config->auth_servers) {
-		switch (authresponse->authcode) {
-		case AUTH_DENIED:
-			debug(LOG_NOTICE, "%s - Denied. Removing client and firewall rules", tmp_c->ip);
-			dup = client_dup(tmp_c);
-			client_list_delete(tmp_c);
-			need_fw_op = 1;
-			op_code = AUTH_DENIED;
-			break;
-
-		case AUTH_VALIDATION_FAILED:
-			debug(LOG_NOTICE, "%s - Validation timeout, now denied. Removing client and firewall rules",
-				  tmp_c->ip);
-			dup = client_dup(tmp_c);
-			client_list_delete(tmp_c);
-			need_fw_op = 1;
-			op_code = AUTH_VALIDATION_FAILED;
-			break;
-
-		case AUTH_ALLOWED:
-			if (tmp_c->fw_connection_state != FW_MARK_KNOWN) {
-				debug(LOG_INFO, "%s - Access has changed to allowed, refreshing firewall and clearing counters",
-					  tmp_c->ip);
-
-				if (tmp_c->fw_connection_state != FW_MARK_PROBATION) {
-					tmp_c->counters.incoming_bytes =
-					tmp_c->counters.outgoing_bytes = 0;
-				} else {
-					debug(LOG_INFO,
-						  "%s - Skipped clearing counters after all, the user was previously in validation",
-						  tmp_c->ip);
-				}
-				dup = client_dup(tmp_c);
-				tmp_c->fw_connection_state = FW_MARK_KNOWN;
-				need_fw_op = 1;
-				op_code = AUTH_ALLOWED;
-			}
-			/* counters_v2 may refresh channel QoS (only if explicit non-zero limits are provided) */
-			if (authresponse->qos_present &&
-			    (authresponse->qos_downrate_bps > 0 || authresponse->qos_uprate_bps > 0)) {
-				apply_qos = 1;
-				if (tmp_c->ip) snprintf(qos_ip4, sizeof(qos_ip4), "%s", tmp_c->ip);
-				if (tmp_c->ip6) snprintf(qos_ip6, sizeof(qos_ip6), "%s", tmp_c->ip6);
-				if (tmp_c->mac) snprintf(qos_mac, sizeof(qos_mac), "%s", tmp_c->mac);
-			}
-			break;
-
-		case AUTH_VALIDATION:
-			debug(LOG_INFO, "%s - User in validation period", tmp_c->ip);
-			break;
-
-		case AUTH_ERROR:
-			debug(LOG_WARNING, "Error communicating with auth server - leaving %s as-is for now", tmp_c->ip);
-			break;
-
-		default:
-			debug(LOG_ERR, "I do not know about authentication code %d", authresponse->authcode);
-			break;
-		}
+		fw_process_authcode_locked(authresponse, tmp_c, &dup, &need_fw_op, &op_code, &qos);
 	}
-
 	UNLOCK_CLIENT_LIST();
 
 	if (need_fw_op && dup) {
@@ -832,17 +876,7 @@ fw_client_process_from_authserver_response(t_authresponse *authresponse, t_clien
 	if (dup) {
 		client_free_node(dup);
 	}
-	if (apply_qos) {
-		if (aw_bpf_qos_apply_client(qos_ip4[0] ? qos_ip4 : NULL,
-					    qos_ip6[0] ? qos_ip6 : NULL,
-					    authresponse->qos_downrate_bps,
-					    authresponse->qos_uprate_bps) < 0) {
-			debug(LOG_WARNING,
-			      "bpf_qos apply failed on counters sync ip=%s mac=%s",
-			      qos_ip4[0] ? qos_ip4 : "N/A",
-			      qos_mac[0] ? qos_mac : "N/A");
-		}
-	}
+	fw_apply_qos_unlocked(authresponse, &qos);
 }
 
 static const char *

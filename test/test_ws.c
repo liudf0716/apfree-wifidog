@@ -66,53 +66,76 @@ append_server_frame(struct evbuffer *buf, uint8_t fin, uint8_t opcode,
 	}
 }
 
+typedef struct {
+	uint8_t opcode;
+	bool masked;
+	size_t hlen;
+	size_t mask_off;
+	uint64_t plen;
+} ws_frame_hdr_t;
+
+static int
+parse_ws_frame_header(struct evbuffer *buf, ws_frame_hdr_t *fh)
+{
+	size_t avail = evbuffer_get_length(buf);
+	if (avail < 2) return 0;
+
+	unsigned char hdr[14];
+	size_t peek = avail < sizeof(hdr) ? avail : sizeof(hdr);
+	evbuffer_copyout(buf, hdr, peek);
+
+	fh->opcode = hdr[0] & 0x0F;
+	fh->masked = !!(hdr[1] & 0x80);
+	fh->plen = hdr[1] & 0x7F;
+	fh->hlen = 2 + (fh->masked ? 4 : 0);
+	fh->mask_off = 2;
+
+	if (fh->plen == 126) {
+		fh->hlen += 2;
+		fh->mask_off += 2;
+		if (avail < fh->hlen) return 0;
+		uint16_t l16 = 0;
+		memcpy(&l16, hdr + 2, 2);
+		fh->plen = ntohs(l16);
+	} else if (fh->plen == 127) {
+		fh->hlen += 8;
+		fh->mask_off += 8;
+		if (avail < fh->hlen) return 0;
+		uint64_t l64 = 0;
+		memcpy(&l64, hdr + 2, 8);
+		fh->plen = ntohll(l64);
+	}
+	return avail >= fh->hlen + fh->plen;
+}
+
+static size_t
+append_ws_text_payload(const unsigned char *frame, const ws_frame_hdr_t *fh,
+                       char *out, size_t out_pos, size_t out_sz)
+{
+	const unsigned char *mask = fh->masked ? (frame + fh->mask_off) : NULL;
+	for (size_t i = 0; i < fh->plen && out_pos + 2 < out_sz; i++) {
+		unsigned char c = frame[fh->hlen + i];
+		if (mask) c ^= mask[i % 4];
+		out[out_pos++] = (char)c;
+	}
+	if (out_pos + 1 < out_sz) out[out_pos++] = '\n';
+	return out_pos;
+}
+
 static size_t
 decode_client_text_frames(struct evbuffer *buf, char *out, size_t out_sz, size_t *out_count)
 {
 	size_t count = 0;
 	size_t out_pos = 0;
+	ws_frame_hdr_t fh;
 
-	while (evbuffer_get_length(buf) >= 2) {
-		unsigned char hdr[14];
-		size_t avail = evbuffer_get_length(buf);
-		size_t peek = avail < sizeof(hdr) ? avail : sizeof(hdr);
-		evbuffer_copyout(buf, hdr, peek);
-
-		uint8_t opcode = hdr[0] & 0x0F;
-		bool masked = !!(hdr[1] & 0x80);
-		uint64_t plen = hdr[1] & 0x7F;
-		size_t hlen = 2 + (masked ? 4 : 0);
-		size_t mask_off = 2;
-
-		if (plen == 126) {
-			hlen += 2;
-			mask_off += 2;
-			if (avail < hlen) break;
-			uint16_t l16 = 0;
-			memcpy(&l16, hdr + 2, 2);
-			plen = ntohs(l16);
-		} else if (plen == 127) {
-			hlen += 8;
-			mask_off += 8;
-			if (avail < hlen) break;
-			uint64_t l64 = 0;
-			memcpy(&l64, hdr + 2, 8);
-			plen = ntohll(l64);
-		}
-		if (avail < hlen + plen) break;
-
-		unsigned char *frame = malloc(hlen + plen);
+	while (parse_ws_frame_header(buf, &fh)) {
+		unsigned char *frame = malloc(fh.hlen + fh.plen);
 		if (!frame) break;
-		evbuffer_remove(buf, frame, hlen + plen);
+		evbuffer_remove(buf, frame, fh.hlen + fh.plen);
 
-		if (opcode == TEXT_FRAME && plen > 0) {
-			unsigned char *mask = masked ? (frame + mask_off) : NULL;
-			for (size_t i = 0; i < plen && out_pos + 2 < out_sz; i++) {
-				unsigned char c = frame[hlen + i];
-				if (mask) c ^= mask[i % 4];
-				out[out_pos++] = (char)c;
-			}
-			if (out_pos + 1 < out_sz) out[out_pos++] = '\n';
+		if (fh.opcode == TEXT_FRAME && fh.plen > 0) {
+			out_pos = append_ws_text_payload(frame, &fh, out, out_pos, out_sz);
 			count++;
 		}
 		free(frame);

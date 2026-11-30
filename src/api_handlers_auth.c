@@ -1750,43 +1750,65 @@ void handle_get_trusted_mac_request(json_object *j_req, api_transport_context_t 
 }
 
 static int
-sync_mac_list_common(json_object *j_macs, const char *uci_opt, bool is_trusted,
-                     json_object *j_response)
+extract_normalized_mac(json_object *j_mac, char *norm_mac, size_t norm_sz,
+                       json_object *j_response)
 {
-    /* Validate all MAC entries first before clearing existing config/UCI */
+    if (!j_mac || !json_object_is_type(j_mac, json_type_string)) {
+        api_response_set_error(j_response, 1002, "MAC list elements must be strings");
+        return -1;
+    }
+    const char *mac = json_object_get_string(j_mac);
+    if (!mac || normalize_mac(mac, norm_mac, norm_sz) != 0 || !is_valid_mac(norm_mac)) {
+        api_response_set_error(j_response, 1002, "Invalid MAC address");
+        return -1;
+    }
+    return 0;
+}
+
+static char *
+build_normalized_mac_csv(json_object *j_macs, size_t *out_added, json_object *j_response)
+{
     size_t len = j_macs ? json_object_array_length(j_macs) : 0;
     size_t buf_len = len * 18 + 16;
     char *buf = calloc(1, buf_len);
     if (!buf) {
         api_response_set_error(j_response, 3000, "Memory allocation failed");
-        return -1;
+        return NULL;
     }
 
     size_t offset = 0;
     size_t added = 0;
     for (size_t i = 0; i < len; i++) {
-        json_object *j_mac = json_object_array_get_idx(j_macs, i);
-        if (!j_mac || !json_object_is_type(j_mac, json_type_string)) {
-            free(buf);
-            api_response_set_error(j_response, 1002, "MAC list elements must be strings");
-            return -1;
-        }
-        const char *mac = json_object_get_string(j_mac);
         char norm_mac[18];
-        if (!mac || normalize_mac(mac, norm_mac, sizeof(norm_mac)) != 0 || !is_valid_mac(norm_mac)) {
+        if (extract_normalized_mac(json_object_array_get_idx(j_macs, i),
+                                   norm_mac, sizeof(norm_mac), j_response) != 0) {
             free(buf);
-            api_response_set_error(j_response, 1002, "Invalid MAC address");
-            return -1;
+            return NULL;
         }
         int written = snprintf(buf + offset, buf_len - offset, "%s%s",
                                (added > 0) ? "," : "", norm_mac);
         if (written < 0 || (size_t)written >= buf_len - offset) {
             free(buf);
             api_response_set_error(j_response, 3000, "MAC list buffer overflow");
-            return -1;
+            return NULL;
         }
         offset += (size_t)written;
         added++;
+    }
+
+    *out_added = added;
+    return buf;
+}
+
+static int
+sync_mac_list_common(json_object *j_macs, const char *uci_opt, bool is_trusted,
+                     json_object *j_response)
+{
+    /* Validate all MAC entries first before clearing existing config/UCI */
+    size_t added = 0;
+    char *buf = build_normalized_mac_csv(j_macs, &added, j_response);
+    if (!buf) {
+        return -1;
     }
 
     if (is_trusted)

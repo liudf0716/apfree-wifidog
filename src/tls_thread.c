@@ -153,6 +153,46 @@ is_address_exist(t_ip_trusted **ips, const char *ip, int family) {
 	return 0;
 }
 
+static t_auth_serv *
+find_auth_server_by_host_locked(const char *target_host)
+{
+	if (!target_host) {
+		return NULL;
+	}
+	for (t_auth_serv *s = config_get_config()->auth_servers; s; s = s->next) {
+		if (s->authserv_hostname && strcmp(s->authserv_hostname, target_host) == 0) {
+			return s;
+		}
+	}
+	return NULL;
+}
+
+static int
+update_auth_server_addr_locked(t_auth_serv *auth_server, const struct evutil_addrinfo *addr)
+{
+	char ip[INET6_ADDRSTRLEN] = {0};
+	int af = 0;
+
+	if (addr->ai_family == PF_INET) {
+		struct sockaddr_in *sin = (struct sockaddr_in *)addr->ai_addr;
+		evutil_inet_ntop(AF_INET, &sin->sin_addr, ip, INET_ADDRSTRLEN);
+		af = AF_INET;
+	} else if (addr->ai_family == PF_INET6) {
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)addr->ai_addr;
+		evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, ip, INET6_ADDRSTRLEN);
+		af = AF_INET6;
+	} else {
+		return 0;
+	}
+
+	if (is_address_exist(&auth_server->ips_auth_server, ip, af)) {
+		return 0;
+	}
+	free(auth_server->last_ip);
+	auth_server->last_ip = safe_strdup(ip);
+	return 1;
+}
+
 /**
  * @brief Callback function to check whether auth server's ip changed or not
  * 
@@ -163,16 +203,12 @@ check_auth_server_available_cb(int errcode, struct evutil_addrinfo *res, void *p
 	if (errcode || !res) { 
 		debug (LOG_INFO, "dns query error : %s", evutil_gai_strerror(errcode));
 		mark_auth_offline();
-		if (target_host) {
-			LOCK_CONFIG();
-			for (t_auth_serv *s = config_get_config()->auth_servers; s; s = s->next) {
-				if (s->authserv_hostname && strcmp(s->authserv_hostname, target_host) == 0) {
-					mark_auth_server_bad(s);
-					break;
-				}
-			}
-			UNLOCK_CONFIG();
+		LOCK_CONFIG();
+		t_auth_serv *bad = find_auth_server_by_host_locked(target_host);
+		if (bad) {
+			mark_auth_server_bad(bad);
 		}
+		UNLOCK_CONFIG();
 		if (res)
 			evutil_freeaddrinfo(res);
 		free(target_host);
@@ -182,45 +218,10 @@ check_auth_server_available_cb(int errcode, struct evutil_addrinfo *res, void *p
 
 	int updated = 0;
 	LOCK_CONFIG();
-	t_auth_serv *auth_server = NULL;
-	if (target_host) {
-		for (t_auth_serv *s = config_get_config()->auth_servers; s; s = s->next) {
-			if (s->authserv_hostname && strcmp(s->authserv_hostname, target_host) == 0) {
-				auth_server = s;
-				break;
-			}
-		}
-	}
-
+	t_auth_serv *auth_server = find_auth_server_by_host_locked(target_host);
 	if (auth_server) {
-		t_ip_trusted **ips_auth_server = &auth_server->ips_auth_server;
-		struct evutil_addrinfo *addr = res;
-		for (; addr != NULL; addr = addr->ai_next) {
-			if (addr->ai_family == PF_INET) {
-				char ip[INET_ADDRSTRLEN] = {0};
-				struct sockaddr_in *sin = (struct sockaddr_in*)addr->ai_addr;
-				evutil_inet_ntop(AF_INET, &sin->sin_addr, ip, INET_ADDRSTRLEN);
-				if (is_address_exist(ips_auth_server, ip, AF_INET)) {
-					continue;
-				}
-				if (auth_server->last_ip) {
-					free(auth_server->last_ip);
-				}
-				auth_server->last_ip = safe_strdup(ip);
-				updated = 1;
-			} else if (addr->ai_family == PF_INET6) {
-				char ip[INET6_ADDRSTRLEN] = {0};
-				struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)addr->ai_addr;
-				evutil_inet_ntop(AF_INET6, &sin6->sin6_addr, ip, INET6_ADDRSTRLEN);
-				if (is_address_exist(ips_auth_server, ip, AF_INET6)) {
-					continue;
-				}
-				if (auth_server->last_ip) {
-					free(auth_server->last_ip);
-				}
-				auth_server->last_ip = safe_strdup(ip);
-				updated = 1;
-			}
+		for (struct evutil_addrinfo *addr = res; addr != NULL; addr = addr->ai_next) {
+			updated |= update_auth_server_addr_locked(auth_server, addr);
 		}
 	}
 	UNLOCK_CONFIG();

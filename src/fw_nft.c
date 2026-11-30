@@ -448,13 +448,41 @@ generate_nft_wifidogx_init_script()
     UNLOCK_CONFIG();
 }
 
+static pid_t
+nftables_wait_child(pid_t pid, int *status_out)
+{
+	pid_t rc;
+	do {
+		rc = waitpid(pid, status_out, 0);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static int
+nftables_write_and_wait(int write_fd, pid_t pid, const char *nft_cmd)
+{
+	int status = 0;
+
+	if (dprintf(write_fd, "%s\n", nft_cmd) < 0) {
+		debug(LOG_ERR, "nft write failed: %s", strerror(errno));
+		close(write_fd);
+		(void)nftables_wait_child(pid, NULL);
+		return 1;
+	}
+	close(write_fd);
+
+	if (nftables_wait_child(pid, &status) < 0) {
+		debug(LOG_ERR, "nft waitpid() failed: %s", strerror(errno));
+		return 1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 static int
 nftables_exec_script(const char *nft_cmd)
 {
 	int pipefd[2];
 	pid_t pid;
-	int status;
-	int rc;
 
 	if (!nft_cmd || !*nft_cmd) {
 		return 1;
@@ -491,27 +519,7 @@ nftables_exec_script(const char *nft_cmd)
 	}
 
 	close(pipefd[0]);
-	if (dprintf(pipefd[1], "%s\n", nft_cmd) < 0) {
-		debug(LOG_ERR, "nft write failed: %s", strerror(errno));
-		close(pipefd[1]);
-		do {
-			rc = waitpid(pid, NULL, 0);
-		} while (rc < 0 && errno == EINTR);
-		return 1;
-	}
-	close(pipefd[1]);
-
-	do {
-		rc = waitpid(pid, &status, 0);
-	} while (rc < 0 && errno == EINTR);
-	if (rc < 0) {
-		debug(LOG_ERR, "nft waitpid() failed: %s", strerror(errno));
-		return 1;
-	}
-	if (WIFEXITED(status)) {
-		return WEXITSTATUS(status);
-	}
-	return 1;
+	return nftables_write_and_wait(pipefd[1], pid, nft_cmd);
 }
 
 static int
