@@ -320,6 +320,12 @@ replace_str(const char *content, const char *old_str, const char *new_str,
     if (!content || !old_str || !new_str || !out || out_len <= 0) {
         return;
     }
+    out[0] = '\0';
+
+    if (old_str[0] == '\0') {
+        snprintf(out, (size_t)out_len, "%s", content);
+        return;
+    }
 
     // Find first occurrence of old_str
     const char *p = strstr(content, old_str); 
@@ -329,15 +335,15 @@ replace_str(const char *content, const char *old_str, const char *new_str,
         return;
     }
 
-    // Calculate prefix length before replacement point
     size_t prefix_len = (size_t)(p - content);
+    size_t old_len = strlen(old_str);
     if (prefix_len >= (size_t)out_len) {
         snprintf(out, (size_t)out_len, "%.*s", out_len - 1, content);
         return;
     }
 
     snprintf(out, (size_t)out_len, "%.*s%s%s",
-             (int)prefix_len, content, new_str, p + strlen(old_str));
+             (int)prefix_len, content, new_str, p + old_len);
 }
 
 /**
@@ -353,6 +359,7 @@ replace_str(const char *content, const char *old_str, const char *new_str,
 static void
 generate_nft_wifidogx_init_script()
 {
+    LOCK_CONFIG();
     s_config *config = config_get_config();
     t_gateway_setting *gw_settings = get_gateway_settings();
     FILE* output_file = NULL;
@@ -361,8 +368,10 @@ generate_nft_wifidogx_init_script()
     // Open output file
     output_file = fopen(NFT_FILENAME_OUT, "w");
     if (output_file == NULL) {
+        UNLOCK_CONFIG();
         debug(LOG_ERR, "Failed to open %s for writing", NFT_FILENAME_OUT);
         termination_handler(0);
+        return;
     }
 
     // Write base initialization rules with port substitution
@@ -436,6 +445,7 @@ generate_nft_wifidogx_init_script()
     }
 
     fclose(output_file);
+    UNLOCK_CONFIG();
 }
 
 static int
@@ -443,7 +453,6 @@ nftables_exec_script(const char *nft_cmd)
 {
 	int pipefd[2];
 	pid_t pid;
-	void (*old_handler)(int);
 	int status;
 	int rc;
 
@@ -468,10 +477,12 @@ nftables_exec_script(const char *nft_cmd)
 		char *argv[] = { "nft", "-f", "-", NULL };
 
 		close(pipefd[1]);
-		if (dup2(pipefd[0], STDIN_FILENO) < 0) {
-			_exit(127);
+		if (pipefd[0] != STDIN_FILENO) {
+			if (dup2(pipefd[0], STDIN_FILENO) < 0) {
+				_exit(127);
+			}
+			close(pipefd[0]);
 		}
-		close(pipefd[0]);
 		if (fw_quiet) {
 			close(STDERR_FILENO);
 		}
@@ -483,12 +494,16 @@ nftables_exec_script(const char *nft_cmd)
 	if (dprintf(pipefd[1], "%s\n", nft_cmd) < 0) {
 		debug(LOG_ERR, "nft write failed: %s", strerror(errno));
 		close(pipefd[1]);
-		waitpid(pid, NULL, 0);
+		do {
+			rc = waitpid(pid, NULL, 0);
+		} while (rc < 0 && errno == EINTR);
 		return 1;
 	}
 	close(pipefd[1]);
 
-	rc = waitpid(pid, &status, 0);
+	do {
+		rc = waitpid(pid, &status, 0);
+	} while (rc < 0 && errno == EINTR);
 	if (rc < 0) {
 		debug(LOG_ERR, "nft waitpid() failed: %s", strerror(errno));
 		return 1;
@@ -547,6 +562,30 @@ nftables_do_command(const char *format, ...)
 	}
 
 	free(fmt_cmd);
+	return rc;
+}
+
+static int
+nftables_exec_evbuffer(struct evbuffer *evb)
+{
+	if (!evb)
+		return 0;
+	size_t len = evbuffer_get_length(evb);
+	if (len == 0)
+		return 0;
+	char *script = malloc(len + 1);
+	if (!script)
+		return 1;
+	evbuffer_copyout(evb, script, len);
+	script[len] = '\0';
+	int rc = nftables_exec_script(script);
+	if (rc != 0) {
+		if (fw_quiet == 0)
+			debug(LOG_ERR, "nft script failed(%d)", rc);
+		else if (fw_quiet == 1)
+			debug(LOG_DEBUG, "nft script failed(%d)", rc);
+	}
+	free(script);
 	return rc;
 }
 
@@ -646,7 +685,7 @@ nft_statistical_set_helper(const char *tab, const char *set_name, char **output,
  * @param[out] outgoing_len Length of output
  */
 static void
-__nft_add_gw()
+append_gw_rules(struct evbuffer *evb)
 {
     t_gateway_setting *gw_settings = get_gateway_settings();
     if (gw_settings == NULL) {
@@ -657,21 +696,13 @@ __nft_add_gw()
     while(gw_settings) {
         if (gw_settings->auth_mode) {
             debug(LOG_DEBUG, "add gateway %s to auth", gw_settings->gw_interface);
-            if (gw_settings->gw_address_v4)
-                nftables_do_command("add element inet wifidogx set_wifidogx_gateway { %s }", gw_settings->gw_address_v4);
-            if (gw_settings->gw_address_v6)
-                nftables_do_command("add element inet wifidogx set_wifidogx_gateway_v6 { %s }", gw_settings->gw_address_v6);
+            if (gw_settings->gw_address_v4 && is_valid_ip(gw_settings->gw_address_v4))
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_gateway { %s }\n", gw_settings->gw_address_v4);
+            if (gw_settings->gw_address_v6 && is_valid_ip6(gw_settings->gw_address_v6))
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_gateway_v6 { %s }\n", gw_settings->gw_address_v6);
         }
         gw_settings = gw_settings->next;
     }
-}
-
-
-static void
-__nft_del_gw()
-{
-    nftables_do_command("flush set inet wifidogx set_wifidogx_gateway");
-    nftables_do_command("flush set inet wifidogx set_wifidogx_gateway_v6");
 }
 
 void
@@ -685,38 +716,55 @@ nft_reload_gw()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb)
+        return;
+
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_gateway\n");
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_gateway_v6\n");
     LOCK_CONFIG();
-    __nft_del_gw();
-    __nft_add_gw();
+    append_gw_rules(evb);
     UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 
 static void
 nft_set_ext_interface()
 {
+    char *ext_if = NULL;
+    LOCK_CONFIG();
     s_config *config = config_get_config();
-    if (!config->external_interface) {
+    if (config->external_interface)
+        ext_if = safe_strdup(config->external_interface);
+    UNLOCK_CONFIG();
+
+    if (!ext_if) {
         debug(LOG_ERR, "ext_interface is NULL");
         return;
     }
 
     // get ext_interface's ip address
-    char *ip = get_iface_ip(config->external_interface);
+    char *ip = get_iface_ip(ext_if);
     if (ip == NULL) {
-        debug(LOG_ERR, "get_iface_ip [%s] failed", config->external_interface);
+        debug(LOG_ERR, "get_iface_ip [%s] failed", ext_if);
+        free(ext_if);
         return;
     }
     nftables_do_command("add element inet wifidogx set_wifidogx_bypass_clients { %s }", ip);
     free(ip);
 
-    ip = get_iface_ip6(config->external_interface);
+    ip = get_iface_ip6(ext_if);
     if (ip == NULL) {
-        debug(LOG_ERR, "get_iface_ip6 [%s] failed", config->external_interface);
+        debug(LOG_ERR, "get_iface_ip6 [%s] failed", ext_if);
+        free(ext_if);
         return;
     }
     nftables_do_command("add element inet wifidogx set_wifidogx_bypass_clients_v6 { %s }", ip);
     free(ip);
+    free(ext_if);
 }
 
 int
@@ -992,18 +1040,22 @@ nft_fw_reload_trusted_maclist()
 
     // Flush existing trust client set
     fprintf(fp, "flush set inet wifidogx set_wifidogx_trust_clients_out\n");
-    
-    // Add rules for each trusted MAC
+
     LOCK_CONFIG();
     s_config *config = config_get_config();
     t_trusted_mac *mac_list = config->trustedmaclist;
+    char norm_mac[18];
+
+    // Add rules for each trusted MAC
     while (mac_list != NULL) {
-        if (mac_list->remaining_time == 0) {
-            fprintf(fp, "add element inet wifidogx set_wifidogx_trust_clients_out { %s }\n", 
-                    mac_list->mac);
-        } else {
-            fprintf(fp, "add element inet wifidogx set_wifidogx_trust_clients_out { %s timeout %ds }\n",
-                    mac_list->mac, mac_list->remaining_time);
+        if (mac_list->mac && normalize_mac(mac_list->mac, norm_mac, sizeof(norm_mac)) == 0) {
+            if (mac_list->remaining_time == 0) {
+                fprintf(fp, "add element inet wifidogx set_wifidogx_trust_clients_out { %s }\n", 
+                        norm_mac);
+            } else {
+                fprintf(fp, "add element inet wifidogx set_wifidogx_trust_clients_out { %s timeout %ds }\n",
+                        norm_mac, mac_list->remaining_time);
+            }
         }
         mac_list = mac_list->next;
     }
@@ -1011,7 +1063,7 @@ nft_fw_reload_trusted_maclist()
 
     fclose(fp);
 
-    // Apply the rules
+    // Apply the rules outside lock
     return nftables_load_file(NFT_WIFIDOGX_TRUST_CLIENTS);
 }
 
@@ -1224,9 +1276,6 @@ nft_fw_counters_update()
         return 0;
     }
 
-    LOCK_CLIENT_LIST();
-    reset_client_list();
-
     int ret = -1;
     // Check if eBPF maps are available
     if (access("/sys/fs/bpf/tc/globals/ipv4_map", F_OK) == 0) {
@@ -1241,145 +1290,86 @@ nft_fw_counters_update()
         ret = nft_fw_counters_update_nftables();
     }
 
-    UNLOCK_CLIENT_LIST();
     return ret;
 }
 
-/**
- * @brief Updates firewall counters using eBPF map statistics
- * 
- * This function retrieves traffic statistics from the eBPF maps in the
- * /sys/fs/bpf/tc/globals/ directory and updates the client list accordingly.
- * 
- * @return 0 on success, -1 on failure
- */
+typedef struct {
+    char ip[INET6_ADDRSTRLEN];
+    struct traffic_stats stats;
+} nft_ebpf_stat_entry_t;
+
 static int
 nft_fw_counters_update_ebpf()
 {
-    // Open IPv4 map
+    // Open IPv4 map and collect entries outside locks
     int ipv4_map_fd = bpf_obj_get("/sys/fs/bpf/tc/globals/ipv4_map");
     if (ipv4_map_fd < 0) {
         debug(LOG_ERR, "Failed to open IPv4 map: %s", strerror(errno));
         return -1;
     }
 
-    // Process IPv4 traffic statistics
+    nft_ebpf_stat_entry_t *v4_entries = NULL;
+    size_t v4_count = 0, v4_cap = 0;
     __be32 ipv4_key = 0, next_ipv4_key = 0;
     struct traffic_stats ipv4_stats;
     int first_key = 1;
-    int ipv4_count = 0;
-    
+    int ipv4_iter = 0;
+
     while (bpf_map_get_next_key(ipv4_map_fd, first_key ? NULL : &ipv4_key, &next_ipv4_key) == 0) {
         if (!first_key && ipv4_key == next_ipv4_key)
             break;
-        if (++ipv4_count > 4096)
+        if (++ipv4_iter > 4096)
             break;
         first_key = 0;
         if (lookup_agg_stats_percpu(ipv4_map_fd, &next_ipv4_key, &ipv4_stats) == 0) {
-            // Convert IPv4 address to string
             char ip_str[INET_ADDRSTRLEN];
             if (inet_ntop(AF_INET, &next_ipv4_key, ip_str, sizeof(ip_str))) {
-                // Find client by IP
-                t_client *client = client_list_find_by_ip(ip_str);
-                if (client) {
-                    // Update client counters. Only refresh last_updated when actual
-                    // byte counters increase to avoid keeping idle clients alive
-                    // due to periodic polling.
-                    uint64_t old_in_bytes = client->counters.incoming_bytes;
-                    uint64_t old_out_bytes = client->counters.outgoing_bytes;
-
-                    client->counters.incoming_bytes = ipv4_stats.incoming.total_bytes + ipv4_stats.incoming.ppe_bytes;
-                    client->counters.incoming_packets = ipv4_stats.incoming.total_packets + ipv4_stats.incoming.ppe_packets;
-                    client->counters.incoming_rate = calc_rate_estimator(&ipv4_stats, true);
-
-                    client->counters.outgoing_bytes = ipv4_stats.outgoing.total_bytes + ipv4_stats.outgoing.ppe_bytes;
-                    client->counters.outgoing_packets = ipv4_stats.outgoing.total_packets + ipv4_stats.outgoing.ppe_packets;
-                    client->counters.outgoing_rate = calc_rate_estimator(&ipv4_stats, false);
-
-                    int has_activity = (client->counters.incoming_bytes > old_in_bytes) ||
-                                       (client->counters.outgoing_bytes > old_out_bytes);
-                    if (has_activity) {
-                        client->counters.last_updated = time(NULL);
-                        client->is_online = 1;
-                    }
-                    
-                    // Initialize name if not set
-                    if (!client->name) {
-                        get_client_name(client);
-                    }
-                    
-                    // Determine if client is on wired connection
-                    if (client->wired == -1) {
-                        client->wired = br_is_device_wired(client->mac);
-                    }
-                    
-                    debug(LOG_DEBUG, "Updated IPv4 client: %s, IN: %llu bytes, OUT: %llu bytes", 
-                          ip_str, client->counters.incoming_bytes, client->counters.outgoing_bytes);
+                if (v4_count == v4_cap) {
+                    size_t ncap = v4_cap ? v4_cap * 2 : 64;
+                    nft_ebpf_stat_entry_t *tmp = realloc(v4_entries, ncap * sizeof(*tmp));
+                    if (!tmp) break;
+                    v4_entries = tmp;
+                    v4_cap = ncap;
                 }
+                snprintf(v4_entries[v4_count].ip, sizeof(v4_entries[v4_count].ip), "%s", ip_str);
+                v4_entries[v4_count].stats = ipv4_stats;
+                v4_count++;
             }
         }
         ipv4_key = next_ipv4_key;
     }
     close(ipv4_map_fd);
 
-    // Open IPv6 map
+    // Open IPv6 map and collect entries outside locks
+    nft_ebpf_stat_entry_t *v6_entries = NULL;
+    size_t v6_count = 0, v6_cap = 0;
     int ipv6_map_fd = bpf_obj_get("/sys/fs/bpf/tc/globals/ipv6_map");
     if (ipv6_map_fd >= 0) {
-        // Process IPv6 traffic statistics
         struct in6_addr ipv6_key, next_ipv6_key;
         struct traffic_stats ipv6_stats;
-        int first_key = 1;
-        int ipv6_count = 0;
-        
+        int first_v6 = 1;
+        int ipv6_iter = 0;
+
         memset(&ipv6_key, 0, sizeof(ipv6_key));
-        
-        while (bpf_map_get_next_key(ipv6_map_fd, first_key ? NULL : &ipv6_key, &next_ipv6_key) == 0) {
-            if (!first_key && memcmp(&ipv6_key, &next_ipv6_key, sizeof(ipv6_key)) == 0)
+        while (bpf_map_get_next_key(ipv6_map_fd, first_v6 ? NULL : &ipv6_key, &next_ipv6_key) == 0) {
+            if (!first_v6 && memcmp(&ipv6_key, &next_ipv6_key, sizeof(ipv6_key)) == 0)
                 break;
-            if (++ipv6_count > 4096)
+            if (++ipv6_iter > 4096)
                 break;
-            first_key = 0;
-            
+            first_v6 = 0;
             if (lookup_agg_stats_percpu(ipv6_map_fd, &next_ipv6_key, &ipv6_stats) == 0) {
-                // Convert IPv6 address to string
                 char ip_str[INET6_ADDRSTRLEN];
                 if (inet_ntop(AF_INET6, &next_ipv6_key, ip_str, sizeof(ip_str))) {
-                    // Find client by IPv6
-                    t_client *client = client_list_find_by_ip(ip_str);
-                    if (client) {
-                        // Update client counters for IPv6. Only refresh last_updated when
-                        // byte counters increase to match nftables semantics.
-                        uint64_t old_in6_bytes = client->counters6.incoming_bytes;
-                        uint64_t old_out6_bytes = client->counters6.outgoing_bytes;
-
-                        client->counters6.incoming_bytes = ipv6_stats.incoming.total_bytes + ipv6_stats.incoming.ppe_bytes;
-                        client->counters6.incoming_packets = ipv6_stats.incoming.total_packets + ipv6_stats.incoming.ppe_packets;
-                        client->counters6.incoming_rate = calc_rate_estimator(&ipv6_stats, true);
-
-                        client->counters6.outgoing_bytes = ipv6_stats.outgoing.total_bytes + ipv6_stats.outgoing.ppe_bytes;
-                        client->counters6.outgoing_packets = ipv6_stats.outgoing.total_packets + ipv6_stats.outgoing.ppe_packets;
-                        client->counters6.outgoing_rate = calc_rate_estimator(&ipv6_stats, false);
-
-                        int has_activity6 = (client->counters6.incoming_bytes > old_in6_bytes) ||
-                                           (client->counters6.outgoing_bytes > old_out6_bytes);
-                        if (has_activity6) {
-                            client->counters6.last_updated = time(NULL);
-                            client->is_online = 1;
-                        }
-                        
-                        // Initialize name if not set
-                        if (!client->name) {
-                            get_client_name(client);
-                        }
-                        
-                        // Determine if client is on wired connection
-                        if (client->wired == -1) {
-                            client->wired = br_is_device_wired(client->mac);
-                        }
-                        
-                        debug(LOG_DEBUG, "Updated IPv6 client: %s, IN: %llu bytes, OUT: %llu bytes", 
-                              ip_str, ipv6_stats.incoming.total_bytes, ipv6_stats.outgoing.total_bytes);
+                    if (v6_count == v6_cap) {
+                        size_t ncap = v6_cap ? v6_cap * 2 : 64;
+                        nft_ebpf_stat_entry_t *tmp = realloc(v6_entries, ncap * sizeof(*tmp));
+                        if (!tmp) break;
+                        v6_entries = tmp;
+                        v6_cap = ncap;
                     }
+                    snprintf(v6_entries[v6_count].ip, sizeof(v6_entries[v6_count].ip), "%s", ip_str);
+                    v6_entries[v6_count].stats = ipv6_stats;
+                    v6_count++;
                 }
             }
             memcpy(&ipv6_key, &next_ipv6_key, sizeof(ipv6_key));
@@ -1389,25 +1379,112 @@ nft_fw_counters_update_ebpf()
         debug(LOG_WARNING, "Failed to open IPv6 map: %s", strerror(errno));
     }
 
-    // Sync trusted MACs into eBPF mac_map if missing
+    // Apply collected stats under LOCK_CLIENT_LIST only (no external commands)
+    LOCK_CLIENT_LIST();
+    reset_client_list();
+
+    for (size_t i = 0; i < v4_count; i++) {
+        t_client *client = client_list_find_by_ip(v4_entries[i].ip);
+        if (!client) continue;
+        struct traffic_stats *st = &v4_entries[i].stats;
+        uint64_t old_in_bytes = client->counters.incoming_bytes;
+        uint64_t old_out_bytes = client->counters.outgoing_bytes;
+
+        client->counters.incoming_bytes = st->incoming.total_bytes + st->incoming.ppe_bytes;
+        client->counters.incoming_packets = st->incoming.total_packets + st->incoming.ppe_packets;
+        client->counters.incoming_rate = calc_rate_estimator(st, true);
+
+        client->counters.outgoing_bytes = st->outgoing.total_bytes + st->outgoing.ppe_bytes;
+        client->counters.outgoing_packets = st->outgoing.total_packets + st->outgoing.ppe_packets;
+        client->counters.outgoing_rate = calc_rate_estimator(st, false);
+
+        if ((client->counters.incoming_bytes > old_in_bytes) ||
+            (client->counters.outgoing_bytes > old_out_bytes)) {
+            client->counters.last_updated = time(NULL);
+            client->is_online = 1;
+        }
+        if (!client->name) {
+            get_client_name(client);
+        }
+        if (client->wired == -1) {
+            client->wired = br_is_device_wired(client->mac);
+        }
+        debug(LOG_DEBUG, "Updated IPv4 client: %s, IN: %llu bytes, OUT: %llu bytes",
+              v4_entries[i].ip, client->counters.incoming_bytes, client->counters.outgoing_bytes);
+    }
+
+    for (size_t i = 0; i < v6_count; i++) {
+        t_client *client = client_list_find_by_ip(v6_entries[i].ip);
+        if (!client) continue;
+        struct traffic_stats *st = &v6_entries[i].stats;
+        uint64_t old_in6_bytes = client->counters6.incoming_bytes;
+        uint64_t old_out6_bytes = client->counters6.outgoing_bytes;
+
+        client->counters6.incoming_bytes = st->incoming.total_bytes + st->incoming.ppe_bytes;
+        client->counters6.incoming_packets = st->incoming.total_packets + st->incoming.ppe_packets;
+        client->counters6.incoming_rate = calc_rate_estimator(st, true);
+
+        client->counters6.outgoing_bytes = st->outgoing.total_bytes + st->outgoing.ppe_bytes;
+        client->counters6.outgoing_packets = st->outgoing.total_packets + st->outgoing.ppe_packets;
+        client->counters6.outgoing_rate = calc_rate_estimator(st, false);
+
+        if ((client->counters6.incoming_bytes > old_in6_bytes) ||
+            (client->counters6.outgoing_bytes > old_out6_bytes)) {
+            client->counters6.last_updated = time(NULL);
+            client->is_online = 1;
+        }
+        if (!client->name) {
+            get_client_name(client);
+        }
+        if (client->wired == -1) {
+            client->wired = br_is_device_wired(client->mac);
+        }
+        debug(LOG_DEBUG, "Updated IPv6 client: %s, IN: %llu bytes, OUT: %llu bytes",
+              v6_entries[i].ip, st->incoming.total_bytes, st->outgoing.total_bytes);
+    }
+
+    UNLOCK_CLIENT_LIST();
+    free(v4_entries);
+    free(v6_entries);
+
+    // Sync trusted MACs into eBPF mac_map outside all locks
     int mac_map_fd = bpf_obj_get("/sys/fs/bpf/tc/globals/mac_map");
     if (mac_map_fd >= 0) {
+        char (*macs)[18] = NULL;
+        size_t mac_count = 0, mac_cap = 0;
+
         LOCK_CONFIG();
         const s_config *config = config_get_config();
         for (t_trusted_mac *p = config->trustedmaclist; p != NULL; p = p->next) {
+            char norm[18];
+            if (p->mac && normalize_mac(p->mac, norm, sizeof(norm)) == 0) {
+                if (mac_count == mac_cap) {
+                    size_t ncap = mac_cap ? mac_cap * 2 : 16;
+                    char (*tmp)[18] = realloc(macs, ncap * sizeof(*tmp));
+                    if (!tmp) break;
+                    macs = tmp;
+                    mac_cap = ncap;
+                }
+                memcpy(macs[mac_count], norm, sizeof(norm));
+                mac_count++;
+            }
+        }
+        UNLOCK_CONFIG();
+
+        for (size_t i = 0; i < mac_count; i++) {
             unsigned char mac_bytes[6];
-            if (sscanf(p->mac, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+            if (sscanf(macs[i], "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
                        &mac_bytes[0], &mac_bytes[1], &mac_bytes[2],
                        &mac_bytes[3], &mac_bytes[4], &mac_bytes[5]) == 6) {
                 struct traffic_stats stats;
                 if (lookup_agg_stats_percpu(mac_map_fd, mac_bytes, &stats) != 0) {
                     char cmd[128];
-                    snprintf(cmd, sizeof(cmd), "aw-bpfctl mac add %s", p->mac);
+                    snprintf(cmd, sizeof(cmd), "aw-bpfctl mac add %s", macs[i]);
                     aw_bpfctl_execute_best_effort(cmd, "trusted mac sync");
                 }
             }
         }
-        UNLOCK_CONFIG();
+        free(macs);
         close(mac_map_fd);
     }
 
@@ -1435,8 +1512,11 @@ nft_fw_counters_update_nftables()
         { "set_wifidogx_auth_in_v4",      0, 0 },
         { "set_wifidogx_auth_in_v6",      0, 1 },
     };
+    const size_t n_sets = sizeof(sets) / sizeof(sets[0]);
+    json_object *jobjects[4] = {NULL, NULL, NULL, NULL};
 
-    for (size_t i = 0; i < sizeof(sets) / sizeof(sets[0]); i++) {
+    // Query nftables and parse JSON completely outside LOCK_CLIENT_LIST()
+    for (size_t i = 0; i < n_sets; i++) {
         char *buf = NULL;
         uint32_t buf_len = 0;
         nft_statistical_set_helper("wifidogx", sets[i].set_name, &buf, &buf_len);
@@ -1450,8 +1530,22 @@ nft_fw_counters_update_nftables()
             debug(LOG_ERR, "Failed to parse json for nft set %s", sets[i].set_name);
             continue;
         }
-        process_nftables_set_json(jobj, sets[i].is_outgoing, sets[i].is_ip6);
-        json_object_put(jobj);
+        jobjects[i] = jobj;
+    }
+
+    LOCK_CLIENT_LIST();
+    reset_client_list();
+    for (size_t i = 0; i < n_sets; i++) {
+        if (jobjects[i]) {
+            process_nftables_set_json(jobjects[i], sets[i].is_outgoing, sets[i].is_ip6);
+        }
+    }
+    UNLOCK_CLIENT_LIST();
+
+    for (size_t i = 0; i < n_sets; i++) {
+        if (jobjects[i]) {
+            json_object_put(jobjects[i]);
+        }
     }
 
     return 0;
@@ -1470,29 +1564,7 @@ nft_fw_auth_reachable()
 }
 
 static void
-__nft_fw_clear_authservers()
-{
-    nftables_do_command("flush set inet wifidogx set_wifidogx_auth_servers");
-    nftables_do_command("flush set inet wifidogx set_wifidogx_auth_servers_v6");
-}
-
-void
-nft_fw_clear_authservers()
-{
-    NFT_WIFIDOGX_BYPASS_MODE();
-
-    if (is_portal_auth_disabled()) {
-        debug(LOG_DEBUG, "Portal authentication is disabled, skip clear_authservers operation");
-        return;
-    }
-
-    LOCK_CONFIG();
-    __nft_fw_clear_authservers();
-    UNLOCK_CONFIG();
-}
-
-static void
-__nft_fw_set_authservers()
+append_authservers_rules(struct evbuffer *evb)
 {
     t_auth_serv *auth_server = get_auth_server();
     if (auth_server == NULL) {
@@ -1505,13 +1577,29 @@ __nft_fw_set_authservers()
         return;
     }
     while(ips) {
-        if (ips->ip_type == IP_TYPE_IPV4) {
-            nftables_do_command("add element inet wifidogx set_wifidogx_auth_servers { %s }", ips->ip);
-        } else if (ips->ip_type == IP_TYPE_IPV6) {
-            nftables_do_command("add element inet wifidogx set_wifidogx_auth_servers_v6 { %s }", ips->ip);
+        if (ips->ip[0] != '\0') {
+            if (ips->ip_type == IP_TYPE_IPV4 && is_valid_ip(ips->ip)) {
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_auth_servers { %s }\n", ips->ip);
+            } else if (ips->ip_type == IP_TYPE_IPV6 && is_valid_ip6(ips->ip)) {
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_auth_servers_v6 { %s }\n", ips->ip);
+            }
         }
         ips = ips->next;
     }
+}
+
+void
+nft_fw_clear_authservers()
+{
+    NFT_WIFIDOGX_BYPASS_MODE();
+
+    if (is_portal_auth_disabled()) {
+        debug(LOG_DEBUG, "Portal authentication is disabled, skip clear_authservers operation");
+        return;
+    }
+
+    nftables_do_command("flush set inet wifidogx set_wifidogx_auth_servers");
+    nftables_do_command("flush set inet wifidogx set_wifidogx_auth_servers_v6");
 }
 
 void
@@ -1524,16 +1612,33 @@ nft_fw_set_authservers()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
     LOCK_CONFIG();
-    __nft_fw_set_authservers();
+    append_authservers_rules(evb);
     UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 static void
-__nft_fw_clear_inner_domains_trusted()
+append_inner_domains_trusted_rules(struct evbuffer *evb)
 {
-    nftables_do_command("flush set inet wifidogx set_wifidogx_inner_trust_domains");
-    nftables_do_command("flush set inet wifidogx set_wifidogx_inner_trust_domains_v6");
+    const s_config *config = config_get_config();
+    t_domain_trusted *domain_trusted = NULL;
+
+    for (domain_trusted = config->inner_domains_trusted; domain_trusted != NULL; domain_trusted = domain_trusted->next) {
+        t_ip_trusted *ip_trusted = NULL;
+        for(ip_trusted = domain_trusted->ips_trusted; ip_trusted != NULL; ip_trusted = ip_trusted->next) {
+            if (ip_trusted->ip[0] == '\0') continue;
+            if (ip_trusted->ip_type == IP_TYPE_IPV4 && is_valid_ip(ip_trusted->ip))
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_inner_trust_domains { %s }\n", ip_trusted->ip);
+            else if (ip_trusted->ip_type == IP_TYPE_IPV6 && is_valid_ip6(ip_trusted->ip))
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_inner_trust_domains_v6 { %s }\n", ip_trusted->ip);
+        }
+    }
 }
 
 void
@@ -1546,26 +1651,8 @@ nft_fw_clear_inner_domains_trusted()
         return;
     }
 
-    LOCK_CONFIG();
-    __nft_fw_clear_inner_domains_trusted();
-    UNLOCK_CONFIG();
-}
-
-static void
-__nft_fw_set_inner_domains_trusted()
-{
-    const s_config *config = config_get_config();
-    t_domain_trusted *domain_trusted = NULL;
-
-    for (domain_trusted = config->inner_domains_trusted; domain_trusted != NULL; domain_trusted = domain_trusted->next) {
-        t_ip_trusted *ip_trusted = NULL;
-        for(ip_trusted = domain_trusted->ips_trusted; ip_trusted != NULL; ip_trusted = ip_trusted->next) {
-            if (ip_trusted->ip_type == IP_TYPE_IPV4)
-                nftables_do_command("add element inet wifidogx set_wifidogx_inner_trust_domains { %s }", ip_trusted->ip);
-            else if (ip_trusted->ip_type == IP_TYPE_IPV6)
-                nftables_do_command("add element inet wifidogx set_wifidogx_inner_trust_domains_v6 { %s }", ip_trusted->ip);
-        }
-    }
+    nftables_do_command("flush set inet wifidogx set_wifidogx_inner_trust_domains");
+    nftables_do_command("flush set inet wifidogx set_wifidogx_inner_trust_domains_v6");
 }
 
 void
@@ -1578,9 +1665,15 @@ nft_fw_set_inner_domains_trusted()
         return;
     }
 
-    LOCK_CONFIG();
-    __nft_fw_set_inner_domains_trusted();
-    UNLOCK_CONFIG();
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
+    LOCK_DOMAIN();
+    append_inner_domains_trusted_rules(evb);
+    UNLOCK_DOMAIN();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 void
@@ -1593,14 +1686,21 @@ nft_fw_refresh_inner_domains_trusted()
         return;
     }
 
-    LOCK_CONFIG();
-    __nft_fw_clear_inner_domains_trusted();
-    __nft_fw_set_inner_domains_trusted();
-    UNLOCK_CONFIG();
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_inner_trust_domains\n");
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_inner_trust_domains_v6\n");
+    LOCK_DOMAIN();
+    append_inner_domains_trusted_rules(evb);
+    UNLOCK_DOMAIN();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 static void
-__nft_fw_set_user_domains_trusted()
+append_user_domains_trusted_rules(struct evbuffer *evb)
 {
     const s_config *config = config_get_config();
     t_domain_trusted *domain_trusted = NULL;
@@ -1610,9 +1710,9 @@ __nft_fw_set_user_domains_trusted()
         for(ip_trusted = domain_trusted->ips_trusted; ip_trusted != NULL; ip_trusted = ip_trusted->next) {
             if (ip_trusted->ip[0] == '\0') continue;
             if (ip_trusted->ip_type == IP_TYPE_IPV6 && is_valid_ip6(ip_trusted->ip)) {
-                nftables_do_command("add element inet wifidogx set_wifidogx_trust_domains_v6 { %s }", ip_trusted->ip);
-            } else if (is_valid_ip(ip_trusted->ip)) {
-                nftables_do_command("add element inet wifidogx set_wifidogx_trust_domains { %s }", ip_trusted->ip);
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_trust_domains_v6 { %s }\n", ip_trusted->ip);
+            } else if (ip_trusted->ip_type == IP_TYPE_IPV4 && is_valid_ip(ip_trusted->ip)) {
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_trust_domains { %s }\n", ip_trusted->ip);
             }
         }
     }
@@ -1628,16 +1728,15 @@ nft_fw_set_user_domains_trusted()
         return;
     }
 
-	LOCK_DOMAIN();
-	__nft_fw_set_user_domains_trusted();
-	UNLOCK_DOMAIN();
-}
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
 
-static void
-__nft_fw_clear_user_domains_trusted()
-{
-    nftables_do_command("flush set inet wifidogx set_wifidogx_trust_domains");
-    nftables_do_command("flush set inet wifidogx set_wifidogx_trust_domains_v6");
+	LOCK_DOMAIN();
+	append_user_domains_trusted_rules(evb);
+	UNLOCK_DOMAIN();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 void
@@ -1650,9 +1749,8 @@ nft_fw_clear_user_domains_trusted()
         return;
     }
 
-    LOCK_DOMAIN();
-    __nft_fw_clear_user_domains_trusted();
-    UNLOCK_DOMAIN();
+    nftables_do_command("flush set inet wifidogx set_wifidogx_trust_domains");
+    nftables_do_command("flush set inet wifidogx set_wifidogx_trust_domains_v6");
 }
 
 void
@@ -1665,21 +1763,21 @@ nft_fw_refresh_user_domains_trusted()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_trust_domains\n");
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_trust_domains_v6\n");
     LOCK_DOMAIN();
-    __nft_fw_clear_user_domains_trusted();
-    __nft_fw_set_user_domains_trusted();
+    append_user_domains_trusted_rules(evb);
     UNLOCK_DOMAIN();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 static void
-__nft_fw_clear_wildcard_domains_trusted()
-{
-    nftables_do_command("flush set inet wifidogx set_wifidogx_wildcard_trust_domains");
-    nftables_do_command("flush set inet wifidogx set_wifidogx_wildcard_trust_domains_v6");
-}
-
-static void
-__nft_fw_set_wildcard_domains_trusted()
+append_wildcard_domains_trusted_rules(struct evbuffer *evb)
 {
     const s_config *config = config_get_config();
     t_domain_trusted *domain_trusted = NULL;
@@ -1687,10 +1785,11 @@ __nft_fw_set_wildcard_domains_trusted()
     for (domain_trusted = config->wildcard_domains_trusted; domain_trusted != NULL; domain_trusted = domain_trusted->next) {
         t_ip_trusted *ip_trusted = NULL;
         for(ip_trusted = domain_trusted->ips_trusted; ip_trusted != NULL; ip_trusted = ip_trusted->next) {
-            if (ip_trusted->ip_type == IP_TYPE_IPV4) {
-                nftables_do_command("add element inet wifidogx set_wifidogx_wildcard_trust_domains { %s }", ip_trusted->ip);
-            } else if (ip_trusted->ip_type == IP_TYPE_IPV6) {
-                nftables_do_command("add element inet wifidogx set_wifidogx_wildcard_trust_domains_v6 { %s }", ip_trusted->ip);
+            if (ip_trusted->ip[0] == '\0') continue;
+            if (ip_trusted->ip_type == IP_TYPE_IPV4 && is_valid_ip(ip_trusted->ip)) {
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_wildcard_trust_domains { %s }\n", ip_trusted->ip);
+            } else if (ip_trusted->ip_type == IP_TYPE_IPV6 && is_valid_ip6(ip_trusted->ip)) {
+                evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_wildcard_trust_domains_v6 { %s }\n", ip_trusted->ip);
             }
         }
     }
@@ -1706,9 +1805,8 @@ nft_fw_clear_wildcard_domains_trusted()
         return;
     }
 
-    LOCK_DOMAIN();
-    __nft_fw_clear_wildcard_domains_trusted();
-    UNLOCK_DOMAIN();
+    nftables_do_command("flush set inet wifidogx set_wifidogx_wildcard_trust_domains");
+    nftables_do_command("flush set inet wifidogx set_wifidogx_wildcard_trust_domains_v6");
 }
 
 void
@@ -1721,10 +1819,17 @@ nft_fw_set_wildcard_domains_trusted()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_wildcard_trust_domains\n");
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_wildcard_trust_domains_v6\n");
     LOCK_DOMAIN();
-    __nft_fw_clear_wildcard_domains_trusted();
-    __nft_fw_set_wildcard_domains_trusted();
+    append_wildcard_domains_trusted_rules(evb);
     UNLOCK_DOMAIN();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 void
@@ -1791,39 +1896,69 @@ void
 nft_fw_del_trusted_mac(const char *mac)
 {
     NFT_WIFIDOGX_BYPASS_MODE();
-
-    LOCK_CONFIG();
     __nft_fw_del_trusted_mac(mac);
-    UNLOCK_CONFIG();
 }
 
 void
 nft_fw_add_trusted_mac(const char *mac, int timeout)
 {
     NFT_WIFIDOGX_BYPASS_MODE();
-
-    LOCK_CONFIG();
     __nft_fw_add_trusted_mac(mac, timeout);
-    UNLOCK_CONFIG();
 }
 
 void
 nft_fw_update_trusted_mac(const char *mac, int timeout)
 {
     NFT_WIFIDOGX_BYPASS_MODE();
-
-    LOCK_CONFIG();
     __nft_fw_del_trusted_mac(mac);
     __nft_fw_add_trusted_mac(mac, timeout);
-    UNLOCK_CONFIG();
 }
 
 static void
-__nft_fw_set_trusted_maclist()
+append_trusted_maclist_rules(struct evbuffer *evb, char (**macs_out)[18], size_t *mac_count_out)
 {
     const s_config *config = config_get_config();
-    for (t_trusted_mac *p = config->trustedmaclist; p != NULL; p = p->next)
-        __nft_fw_add_trusted_mac(p->mac, p->remaining_time);
+    char (*macs)[18] = NULL;
+    size_t count = 0, cap = 0;
+
+    for (t_trusted_mac *p = config->trustedmaclist; p != NULL; p = p->next) {
+        char norm_mac[18];
+        if (!p->mac || normalize_mac(p->mac, norm_mac, sizeof(norm_mac)) != 0) {
+            debug(LOG_ERR, "Invalid MAC in trustedmaclist: %s", p->mac ? p->mac : "(null)");
+            continue;
+        }
+        if (p->remaining_time == 0)
+            evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_trust_clients_out { %s }\n", norm_mac);
+        else
+            evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_trust_clients_out { %s timeout %ds }\n", norm_mac, p->remaining_time);
+
+        if (macs_out && mac_count_out) {
+            if (count == cap) {
+                size_t ncap = cap ? cap * 2 : 16;
+                char (*tmp)[18] = realloc(macs, ncap * sizeof(*tmp));
+                if (!tmp) continue;
+                macs = tmp;
+                cap = ncap;
+            }
+            memcpy(macs[count], norm_mac, sizeof(norm_mac));
+            count++;
+        }
+    }
+
+    if (macs_out && mac_count_out) {
+        *macs_out = macs;
+        *mac_count_out = count;
+    }
+}
+
+static void
+sync_trusted_macs_bpf(char (*macs)[18], size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        char cmd[128] = {0};
+        snprintf(cmd, sizeof(cmd), "aw-bpfctl mac add %s", macs[i]);
+        aw_bpfctl_execute_best_effort(cmd, "trusted mac add");
+    }
 }
 
 void
@@ -1836,15 +1971,19 @@ nft_fw_set_trusted_maclist()
         return;
     }
 
-    LOCK_CONFIG();
-    __nft_fw_set_trusted_maclist();
-    UNLOCK_CONFIG();
-}
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+    char (*macs)[18] = NULL;
+    size_t count = 0;
 
-static void
-__nft_fw_clear_trusted_maclist()
-{
-    nftables_do_command("flush set inet wifidogx set_wifidogx_trust_clients_out");
+    LOCK_CONFIG();
+    append_trusted_maclist_rules(evb, &macs, &count);
+    UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
+    sync_trusted_macs_bpf(macs, count);
+    free(macs);
 }
 
 void
@@ -1857,9 +1996,7 @@ nft_fw_clear_trusted_maclist()
         return;
     }
 
-    LOCK_CONFIG();
-    __nft_fw_clear_trusted_maclist();
-    UNLOCK_CONFIG();
+    nftables_do_command("flush set inet wifidogx set_wifidogx_trust_clients_out");
 }
 
 void
@@ -1872,10 +2009,20 @@ nft_fw_refresh_trusted_maclist()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+    char (*macs)[18] = NULL;
+    size_t count = 0;
+
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_trust_clients_out\n");
     LOCK_CONFIG();
-    __nft_fw_clear_trusted_maclist();
-    __nft_fw_set_trusted_maclist();
+    append_trusted_maclist_rules(evb, &macs, &count);
     UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
+    sync_trusted_macs_bpf(macs, count);
+    free(macs);
 }
 
 void 
@@ -1896,7 +2043,6 @@ nft_fw_set_mac_temporary(const char *mac, int which)
     }
     mac = norm_mac;
 
-    LOCK_CONFIG();
     if (which == 0) {
 		nftables_do_command("add element inet wifidogx set_wifidogx_tmp_trust_clients { %s }", mac);
 	} else if(which > 0) { // trusted
@@ -1906,18 +2052,22 @@ nft_fw_set_mac_temporary(const char *mac, int which)
 	} else if(which < 0) { // untrusted
 		nftables_do_command("add element inet wifidogx set_wifidogx_untrust_macs { %s }", mac);
 	}
-    UNLOCK_CONFIG();
 }
 
 static void
-__nft_fw_set_untrusted_maclist()
+append_untrusted_maclist_rules(struct evbuffer *evb)
 {
     const s_config *config = config_get_config();
     for (t_trusted_mac *p = config->mac_blacklist; p != NULL; p = p->next) {
+        char norm_mac[18];
+        if (!p->mac || normalize_mac(p->mac, norm_mac, sizeof(norm_mac)) != 0) {
+            debug(LOG_ERR, "Invalid MAC in mac_blacklist: %s", p->mac ? p->mac : "(null)");
+            continue;
+        }
         if (p->remaining_time > 0)
-            nftables_do_command("add element inet wifidogx set_wifidogx_untrust_macs { %s timeout %ds }", p->mac, p->remaining_time);
+            evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_untrust_macs { %s timeout %ds }\n", norm_mac, p->remaining_time);
         else
-            nftables_do_command("add element inet wifidogx set_wifidogx_untrust_macs { %s }", p->mac);
+            evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_untrust_macs { %s }\n", norm_mac);
     }
 }
 
@@ -1931,9 +2081,15 @@ nft_fw_set_untrusted_maclist()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
     LOCK_CONFIG();
-    __nft_fw_set_untrusted_maclist();
+    append_untrusted_maclist_rules(evb);
     UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 void
@@ -1946,9 +2102,7 @@ nft_fw_clear_untrusted_maclist()
         return;
     }
 
-    LOCK_CONFIG();
     nftables_do_command("flush set inet wifidogx set_wifidogx_untrust_macs");
-    UNLOCK_CONFIG();
 }
 
 void
@@ -1968,9 +2122,7 @@ nft_fw_add_untrusted_mac(const char *mac)
         return;
     }
 
-    LOCK_CONFIG();
     nftables_do_command("add element inet wifidogx set_wifidogx_untrust_macs { %s }", norm_mac);
-    UNLOCK_CONFIG();
 }
 
 void
@@ -1990,9 +2142,7 @@ nft_fw_del_untrusted_mac(const char *mac)
         return;
     }
 
-    LOCK_CONFIG();
     nftables_do_command("delete element inet wifidogx set_wifidogx_untrust_macs { %s }", norm_mac);
-    UNLOCK_CONFIG();
 }
 
 void
@@ -2012,9 +2162,7 @@ nft_fw_add_anti_nat_permit(const char *mac)
         return;
     }
 
-    LOCK_CONFIG();
     nftables_do_command("add element inet wifidogx set_wifidogx_antinat_local_macs { %s }", norm_mac);
-    UNLOCK_CONFIG();
 }
 
 void
@@ -2034,13 +2182,11 @@ nft_fw_del_anti_nat_permit(const char *mac)
         return;
     }
 
-    LOCK_CONFIG();
     nftables_do_command("delete element inet wifidogx set_wifidogx_antinat_local_macs { %s }", norm_mac);
-    UNLOCK_CONFIG();
 }
 
 static void
-__nft_fw_set_anti_nat_permit()
+append_anti_nat_permit_rules(struct evbuffer *evb)
 {
     const s_config *config = config_get_config();
     char *copy;
@@ -2059,7 +2205,7 @@ __nft_fw_set_anti_nat_permit()
             debug(LOG_ERR, "Invalid MAC in anti_nat_permit_macs: %s", tok);
             continue;
         }
-        nftables_do_command("add element inet wifidogx set_wifidogx_antinat_local_macs { %s }", norm_mac);
+        evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_antinat_local_macs { %s }\n", norm_mac);
     }
     free(copy);
 }
@@ -2074,9 +2220,15 @@ nft_fw_set_anti_nat_permit()
         return;
     }
 
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) return;
+
     LOCK_CONFIG();
-    __nft_fw_set_anti_nat_permit();
+    append_anti_nat_permit_rules(evb);
     UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 /**
@@ -2088,7 +2240,7 @@ nft_fw_set_anti_nat_permit()
  * 3. Setting up external interface rules
  * 4. Adding gateway rules
  * 5. Configuring authentication server rules
- * 6. Setting up trusted MAC address list
+ * 6. Setting up trusted and untrusted MAC address lists
  * 7. Configuring anti-NAT permit rules
  *
  * @return Returns 1 upon successful completion
@@ -2107,20 +2259,34 @@ nft_fw_init()
 	generate_nft_wifidogx_init_script();
 	nft_do_init_script_command();
     nft_set_ext_interface();
+
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb) {
+        return 1;
+    }
+
+    char (*trusted_macs)[18] = NULL;
+    size_t trusted_count = 0;
+
+    /* Enforce strict lock hierarchy LOCK_CONFIG -> LOCK_DOMAIN, and release before nft execution */
     LOCK_CONFIG();
-    __nft_add_gw();
-    __nft_fw_set_authservers();
-    __nft_fw_set_trusted_maclist();
-    __nft_fw_set_untrusted_maclist();
-    __nft_fw_set_anti_nat_permit();
-    UNLOCK_CONFIG();
-    
-    // Add domain whitelist settings
     LOCK_DOMAIN();
-    __nft_fw_set_user_domains_trusted();
-    __nft_fw_set_wildcard_domains_trusted();
-    __nft_fw_set_inner_domains_trusted();
+    append_gw_rules(evb);
+    append_authservers_rules(evb);
+    append_trusted_maclist_rules(evb, &trusted_macs, &trusted_count);
+    append_untrusted_maclist_rules(evb);
+    append_anti_nat_permit_rules(evb);
+    append_inner_domains_trusted_rules(evb);
+    append_user_domains_trusted_rules(evb);
+    append_wildcard_domains_trusted_rules(evb);
     UNLOCK_DOMAIN();
+    UNLOCK_CONFIG();
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
+
+    sync_trusted_macs_bpf(trusted_macs, trusted_count);
+    free(trusted_macs);
 
     return 1;
 }

@@ -299,7 +299,7 @@ fw_reconcile(void)
 	fw_init();
 
 #ifdef AW_FW4
-    /* 立即从内存恢复在线用户和信任列表，这是最实时的 */
+    /* Restore runtime client sets, trusted MACs, and untrusted MAC blacklist */
     nft_fw_reload_client();
     nft_fw_reload_trusted_maclist();
     nft_fw_set_untrusted_maclist();
@@ -307,9 +307,7 @@ fw_reconcile(void)
 
     // Call snapshot load if implemented
     if (!is_portal_auth_disabled() && !is_bypass_mode()) {
-        LOCK_CLIENT_LIST();
-        __client_snapshot_load();
-        UNLOCK_CLIENT_LIST();
+        client_snapshot_load();
     } else {
         debug(LOG_DEBUG, "Portal auth disabled or bypass mode, skip snapshot load");
     }
@@ -748,6 +746,13 @@ void
 fw_client_process_from_authserver_response(t_authresponse *authresponse, t_client *p1)
 {
 	s_config *config = config_get_config();
+	t_client *dup = NULL;
+	int need_fw_op = 0;
+	int op_code = 0;
+	int apply_qos = 0;
+	char qos_ip4[INET6_ADDRSTRLEN] = {0};
+	char qos_ip6[INET6_ADDRSTRLEN] = {0};
+	char qos_mac[32] = {0};
 	assert(p1 != NULL);
 
 	LOCK_CLIENT_LIST();
@@ -758,20 +763,23 @@ fw_client_process_from_authserver_response(t_authresponse *authresponse, t_clien
 		return;	   /* Next client please */
 	}
 
-	
 	if (config->auth_servers) {
 		switch (authresponse->authcode) {
 		case AUTH_DENIED:
 			debug(LOG_NOTICE, "%s - Denied. Removing client and firewall rules", tmp_c->ip);
-			fw_client_operation(authresponse->authcode, tmp_c);
+			dup = client_dup(tmp_c);
 			client_list_delete(tmp_c);
+			need_fw_op = 1;
+			op_code = AUTH_DENIED;
 			break;
 
 		case AUTH_VALIDATION_FAILED:
 			debug(LOG_NOTICE, "%s - Validation timeout, now denied. Removing client and firewall rules",
 				  tmp_c->ip);
-			fw_client_operation(authresponse->authcode, tmp_c);
+			dup = client_dup(tmp_c);
 			client_list_delete(tmp_c);
+			need_fw_op = 1;
+			op_code = AUTH_VALIDATION_FAILED;
 			break;
 
 		case AUTH_ALLOWED:
@@ -783,33 +791,26 @@ fw_client_process_from_authserver_response(t_authresponse *authresponse, t_clien
 					tmp_c->counters.incoming_bytes =
 					tmp_c->counters.outgoing_bytes = 0;
 				} else {
-					//We don't want to clear counters if the user was in validation, it probably already transmitted data..
 					debug(LOG_INFO,
 						  "%s - Skipped clearing counters after all, the user was previously in validation",
 						  tmp_c->ip);
 				}
-				fw_client_operation(AUTH_ALLOWED, tmp_c);
+				dup = client_dup(tmp_c);
+				tmp_c->fw_connection_state = FW_MARK_KNOWN;
+				need_fw_op = 1;
+				op_code = AUTH_ALLOWED;
 			}
 			/* counters_v2 may refresh channel QoS (only if explicit non-zero limits are provided) */
 			if (authresponse->qos_present &&
 			    (authresponse->qos_downrate_bps > 0 || authresponse->qos_uprate_bps > 0)) {
-				if (aw_bpf_qos_apply_client(tmp_c->ip, tmp_c->ip6,
-							    authresponse->qos_downrate_bps,
-							    authresponse->qos_uprate_bps) < 0) {
-					debug(LOG_WARNING,
-					      "bpf_qos apply failed on counters sync ip=%s mac=%s",
-					      tmp_c->ip ? tmp_c->ip : "N/A",
-					      tmp_c->mac ? tmp_c->mac : "N/A");
-				}
+				apply_qos = 1;
+				if (tmp_c->ip) snprintf(qos_ip4, sizeof(qos_ip4), "%s", tmp_c->ip);
+				if (tmp_c->ip6) snprintf(qos_ip6, sizeof(qos_ip6), "%s", tmp_c->ip6);
+				if (tmp_c->mac) snprintf(qos_mac, sizeof(qos_mac), "%s", tmp_c->mac);
 			}
 			break;
 
 		case AUTH_VALIDATION:
-			/*
-			 * Do nothing, user
-			 * is in validation
-			 * period
-			 */
 			debug(LOG_INFO, "%s - User in validation period", tmp_c->ip);
 			break;
 
@@ -824,6 +825,24 @@ fw_client_process_from_authserver_response(t_authresponse *authresponse, t_clien
 	}
 
 	UNLOCK_CLIENT_LIST();
+
+	if (need_fw_op && dup) {
+		fw_client_operation(op_code, dup);
+	}
+	if (dup) {
+		client_free_node(dup);
+	}
+	if (apply_qos) {
+		if (aw_bpf_qos_apply_client(qos_ip4[0] ? qos_ip4 : NULL,
+					    qos_ip6[0] ? qos_ip6 : NULL,
+					    authresponse->qos_downrate_bps,
+					    authresponse->qos_uprate_bps) < 0) {
+			debug(LOG_WARNING,
+			      "bpf_qos apply failed on counters sync ip=%s mac=%s",
+			      qos_ip4[0] ? qos_ip4 : "N/A",
+			      qos_mac[0] ? qos_mac : "N/A");
+		}
+	}
 }
 
 static const char *

@@ -40,7 +40,7 @@ set(src_wdctlx
 set(common_libs
 	pthread m z json-c ssl crypto
 	event event_pthreads event_openssl netfilter_queue
-	resolv mosquitto uci
+	resolv mosquitto ${UCI_LIBRARIES}
 )
 
 if(HAVE_LIBBPF)
@@ -126,6 +126,7 @@ install(TARGETS wifidogx wdctlx
 	RUNTIME DESTINATION bin
 )
 
+if(BUILD_TESTING)
 add_executable(test_review_fixes
 	${CMAKE_SOURCE_DIR}/test/test_review_fixes.c
 	util.c
@@ -144,3 +145,113 @@ target_include_directories(test_review_fixes PRIVATE
 )
 target_link_libraries(test_review_fixes pthread)
 add_test(NAME review_fixes COMMAND test_review_fixes)
+
+set(src_apfreewifidog_no_main ${src_apfreewifidog})
+list(REMOVE_ITEM src_apfreewifidog_no_main main.c)
+
+set(src_test_ws ${src_apfreewifidog_no_main})
+list(REMOVE_ITEM src_test_ws ws_thread.c)
+
+set(src_test_mqtt ${src_apfreewifidog_no_main})
+list(REMOVE_ITEM src_test_mqtt mqtt_thread.c)
+
+set(_test_wrap_flags
+	-Wl,--wrap=execvp
+	-Wl,--wrap=popen
+	-Wl,--wrap=fopen
+	-Wl,--wrap=termination_handler
+	-Wl,--wrap=uci_open_package
+	-Wl,--wrap=uci_close_package
+	-Wl,--wrap=uci_set_config_path_staged
+	-Wl,--wrap=uci_commit_package_by_name
+	-Wl,--wrap=uci_get_value
+	-Wl,--wrap=uci_set_value
+	-Wl,--wrap=uci_del_value
+	-Wl,--wrap=uci_add_list_value
+	-Wl,--wrap=uci_del_list_option
+	-Wl,--wrap=mnl_socket_open
+	-Wl,--wrap=mnl_socket_bind
+	-Wl,--wrap=mnl_socket_sendto
+	-Wl,--wrap=mnl_socket_recvfrom
+	-Wl,--wrap=mnl_socket_close
+)
+if(HAVE_LIBBPF)
+	list(APPEND _test_wrap_flags
+		-Wl,--wrap=bpf_obj_get
+		-Wl,--wrap=bpf_map_update_elem
+		-Wl,--wrap=bpf_map_lookup_elem
+		-Wl,--wrap=bpf_map_get_next_key
+		-Wl,--wrap=libbpf_num_possible_cpus
+	)
+endif()
+
+add_executable(test_core_fixes
+	${CMAKE_SOURCE_DIR}/test/test_core_fixes.c
+	${src_apfreewifidog_no_main}
+	${fw_source}
+)
+target_include_directories(test_core_fixes PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_SOURCE_DIR}/include
+	${JSONC_INCLUDE_DIRS}
+	${UCI_INCLUDE_DIRS}
+	${LIBEVENT_INCLUDE_DIRS}
+	${OPENSSL_INCLUDE_DIRS}
+	${MOSQUITTO_INCLUDE_DIRS}
+)
+target_link_libraries(test_core_fixes PRIVATE
+	${_test_wrap_flags}
+	${common_libs}
+	${fw_libs}
+	${CURL_LIBRARIES}
+)
+add_test(NAME core_fixes COMMAND test_core_fixes)
+
+add_executable(test_ws
+	${CMAKE_SOURCE_DIR}/test/test_ws.c
+	${src_test_ws}
+	${fw_source}
+)
+target_include_directories(test_ws PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_SOURCE_DIR}/include
+	${JSONC_INCLUDE_DIRS}
+	${UCI_INCLUDE_DIRS}
+	${LIBEVENT_INCLUDE_DIRS}
+	${OPENSSL_INCLUDE_DIRS}
+	${MOSQUITTO_INCLUDE_DIRS}
+)
+target_link_libraries(test_ws PRIVATE
+	${common_libs}
+	${fw_libs}
+	${CURL_LIBRARIES}
+)
+add_test(NAME ws COMMAND test_ws)
+
+add_executable(test_mqtt
+	${CMAKE_SOURCE_DIR}/test/test_mqtt.c
+	${src_test_mqtt}
+	${fw_source}
+)
+target_include_directories(test_mqtt PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_SOURCE_DIR}/include
+	${JSONC_INCLUDE_DIRS}
+	${UCI_INCLUDE_DIRS}
+	${LIBEVENT_INCLUDE_DIRS}
+	${OPENSSL_INCLUDE_DIRS}
+	${MOSQUITTO_INCLUDE_DIRS}
+)
+target_link_libraries(test_mqtt PRIVATE
+	-Wl,--wrap=mosquitto_publish
+	-Wl,--wrap=mosquitto_tls_set
+	-Wl,--wrap=mosquitto_tls_insecure_set
+	-Wl,--wrap=mosquitto_connect_async
+	-Wl,--wrap=mosquitto_loop_start
+	-Wl,--wrap=mosquitto_loop_forever
+	${common_libs}
+	${fw_libs}
+	${CURL_LIBRARIES}
+)
+add_test(NAME mqtt COMMAND test_mqtt)
+endif()

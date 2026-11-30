@@ -1439,6 +1439,8 @@ remove_mac_from_list(const char *mac, mac_choice_t which)
                     config.mac_blacklist = u_curr->next;
                 }
                 free(u_curr->mac);
+                if (u_curr->ip) free(u_curr->ip);
+                if (u_curr->serial) free(u_curr->serial);
                 free(u_curr);
                 break;
             }
@@ -1926,9 +1928,9 @@ __add_ip_2_domain(t_domain_trusted *dt, const char *ip)
 
 	if(ipt == NULL) {
 		ipt = (t_ip_trusted *)malloc(sizeof(t_ip_trusted));
+		if (!ipt) return NULL;
 		memset(ipt, 0, sizeof(t_ip_trusted));
-		strncpy(ipt->ip, ip, INET6_ADDRSTRLEN); // Use INET6_ADDRSTRLEN
-		ipt->ip[INET6_ADDRSTRLEN-1] = '\0';
+		snprintf(ipt->ip, sizeof(ipt->ip), "%s", ip); // Use INET6_ADDRSTRLEN
 		if (inet_pton(AF_INET, ip, &ipt->uip.ipv4) == 1)
 			ipt->ip_type = IP_TYPE_IPV4;
 		else if (inet_pton(AF_INET6, ip, &ipt->uip.ipv6) == 1)
@@ -2038,7 +2040,7 @@ add_domain_ip_pair(const char *args, trusted_domain_t which)
 	}
 
 	ip = ptrcopy;
-	if (ip == NULL || !is_valid_ip(ip)) {
+	if (!ip || (!is_valid_ip(ip) && !is_valid_ip6(ip))) {
 		debug(LOG_DEBUG, "illegal ip");
 		free(pt);
 		return;

@@ -387,6 +387,7 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
     if (!device) {
         api_response_set_error(j_response, 3001, "Failed to select scan device");
         send_json_response(transport, j_response);
+        json_object_put(j_networks);
         json_object_put(j_response);
         return;
     }
@@ -399,6 +400,7 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
         api_response_set_error(j_response, 3000, "Failed to invoke ubus iwinfo scan");
         if (device) free(device);
         send_json_response(transport, j_response);
+        json_object_put(j_networks);
         json_object_put(j_response);
         return;
     }
@@ -412,6 +414,7 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
         if (device) free(device);
         api_response_set_error(j_response, 3000, "Memory allocation failed");
         send_json_response(transport, j_response);
+        json_object_put(j_networks);
         json_object_put(j_response);
         return;
     }
@@ -436,6 +439,8 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
         if (device) free(device);
         if (j_data) {
             json_object_object_add(j_data, "networks", j_networks);
+        } else {
+            json_object_put(j_networks);
         }
         api_response_set_success(j_response, "OK");
         json_object *j_fd_empty = json_object_new_object();
@@ -454,6 +459,7 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
         if (device) free(device);
         api_response_set_error(j_response, 3000, "Failed to parse ubus iwinfo JSON output");
         send_json_response(transport, j_response);
+        json_object_put(j_networks);
         json_object_put(j_response);
         return;
     }
@@ -521,6 +527,8 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
 
     if (j_data) {
         json_object_object_add(j_data, "networks", j_networks);
+    } else {
+        json_object_put(j_networks);
     }
     api_response_set_success(j_response, "OK");
     /* Describe fields */

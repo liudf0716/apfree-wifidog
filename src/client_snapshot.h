@@ -19,9 +19,9 @@ int client_snapshot_save(void);
 int client_snapshot_load(void);
 
 /**
- * @brief Load online clients and trusted MACs from /etc/client_snapshot.json (without locking)
+ * @brief Load online clients and trusted MACs from /etc/client_snapshot.json
  * @return 0 on success, -1 on error
- * @note This function does not provide internal locking, caller must hold LOCK_CLIENT_LIST()
+ * @note Locks internally around client list / config mutations without holding locks across firewall commands
  */
 int __client_snapshot_load(void);
 

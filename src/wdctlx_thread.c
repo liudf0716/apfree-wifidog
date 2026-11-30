@@ -186,7 +186,12 @@ wdctl_client_read_cb(struct bufferevent *bev, void *ctx)
     if (!buf) return;
     memset(buf, 0, nbytes+1);
 
-    if (evbuffer_remove(input, buf, nbytes) > 0) {
+    int removed = evbuffer_remove(input, buf, nbytes);
+    if (removed > 0) {
+        size_t len = (size_t)removed;
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+            buf[--len] = '\0';
+        }
         wdctl_cmd_process(bev, buf);
     }
     free(buf);
@@ -226,19 +231,59 @@ void
 thread_wdctl(void *arg)
 {
     struct sockaddr_un *su_socket = create_unix_socket((char *)arg);
-    if (!su_socket) termination_handler(0);
     free(arg);
+    if (!su_socket) {
+        termination_handler(0);
+        return;
+    }
 
     struct event_base *wdctl_base = event_base_new();
-    if (!wdctl_base) termination_handler(0);
+    if (!wdctl_base) {
+        free(su_socket);
+        termination_handler(0);
+        return;
+    }
 
-    struct evconnlistener *listener = evconnlistener_new_bind(wdctl_base, wdctl_listen_new_client, wdctl_base,
-        LEV_OPT_CLOSE_ON_FREE|LEV_OPT_CLOSE_ON_EXEC|LEV_OPT_REUSEABLE,
-        -1, (struct sockaddr*)su_socket, sizeof(struct sockaddr_un));
-    if (!listener) termination_handler(0);
+    int sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sock_fd < 0) {
+        event_base_free(wdctl_base);
+        free(su_socket);
+        termination_handler(0);
+        return;
+    }
+
+    /* Restrict permissions on the socket inode before bind() to avoid a TOCTOU window */
+    (void)fchmod(sock_fd, 0600);
+
+    if (bind(sock_fd, (struct sockaddr *)su_socket, sizeof(struct sockaddr_un)) != 0 ||
+        chmod(su_socket->sun_path, 0600) != 0) {
+        debug(LOG_ERR, "Failed to bind/chmod 0600 on wdctl socket %s: %s",
+              su_socket->sun_path, strerror(errno));
+        close(sock_fd);
+        unlink(su_socket->sun_path);
+        event_base_free(wdctl_base);
+        free(su_socket);
+        termination_handler(0);
+        return;
+    }
+
+    struct evconnlistener *listener = evconnlistener_new(
+        wdctl_base, wdctl_listen_new_client, wdctl_base,
+        LEV_OPT_CLOSE_ON_FREE | LEV_OPT_CLOSE_ON_EXEC, -1, sock_fd);
+    if (!listener) {
+        close(sock_fd);
+        unlink(su_socket->sun_path);
+        event_base_free(wdctl_base);
+        free(su_socket);
+        termination_handler(0);
+        return;
+    }
+    free(su_socket);
 
     event_base_dispatch(wdctl_base);
 
+    evconnlistener_free(listener);
+    event_base_free(wdctl_base);
     termination_handler(1);
 }
 
@@ -317,7 +362,8 @@ wdctl_reset(struct bufferevent *fd, const char *arg)
         return;
     }
 
-    t_client *node;
+    t_client *node = NULL;
+    t_client *dup = NULL;
 
     LOCK_CLIENT_LIST();
     /* We get the node or return... */
@@ -329,16 +375,16 @@ wdctl_reset(struct bufferevent *fd, const char *arg)
         bufferevent_write(fd, "No", 2);   /* Error handling in fucntion sufficient. */
         return;
     }
-    t_client *copy = client_dup(node);
+    dup = client_dup(node);
     client_list_delete(node);
     UNLOCK_CLIENT_LIST();
 
     /* Immediately deny and remove the client locally, then save snapshot.
      * We avoid the async auth-server logout path here (ev_logout_client)
      * because wdctl reset should force immediate removal. */
-    if (copy) {
-        fw_deny(copy);
-        client_free_node(copy);
+    if (dup) {
+        fw_deny(dup);
+        client_free_node(dup);
     }
 
     /* Persist current client snapshot to disk */
@@ -725,6 +771,7 @@ wdctl_add_auth_client(struct bufferevent *fd, const char *args)
      * client_list_add() inserts at head and expects the caller to hold the
      * client list lock. Acquire the lock to avoid races. */
     t_client *client = NULL;
+    t_client *dup = NULL;
     LOCK_CLIENT_LIST();
     client = client_list_add(ip, mac, NULL, gw);
     if (!client) {
@@ -733,14 +780,18 @@ wdctl_add_auth_client(struct bufferevent *fd, const char *args)
         goto OUT;
     }
     client->is_online = 1;
-    int fw_rc = fw_allow(client, FW_MARK_KNOWN);
+    dup = client_dup(client);
+    client->fw_connection_state = FW_MARK_KNOWN;
     UNLOCK_CLIENT_LIST();
 
-    if (fw_rc != 0) {
+    if (!dup || fw_allow(dup, FW_MARK_KNOWN) != 0) {
         debug(LOG_WARNING, "wdctl_add_auth_client: fw_allow failed for %s %s", ip, mac);
     } else {
         client_snapshot_save();
         debug(LOG_INFO, "wdctl_add_auth_client: client %s %s added, allowed and snapshot saved", ip, mac);
+    }
+    if (dup) {
+        client_free_node(dup);
     }
     
 OUT:
@@ -811,9 +862,7 @@ wdctl_save_user(struct bufferevent *fd)
 static void
 wdctl_restore_user(struct bufferevent *fd)
 {
-    LOCK_CLIENT_LIST();
-    __client_snapshot_load();
-    UNLOCK_CLIENT_LIST();
+    client_snapshot_load();
     bufferevent_write(fd, "Yes", 3);
 }
 
@@ -866,20 +915,23 @@ wdctl_user_auth(struct bufferevent *fd, const char *json_value)
         const char *serial = json_object_get_string(serial_jo);
         const char *time_str = json_object_get_string(time_jo);
         const char *mac = json_object_get_string(mac_jo);
-        const char *nat = json_object_get_string(nat_jo);
-        if (!time_str || !mac || !nat) {
-            debug(LOG_ERR, "Null required field in user object");
+        const char *nat = json_object_get_string(nat_jo);           
+
+        if (!time_str || !mac || !nat || !is_valid_mac(mac)) {
+            debug(LOG_ERR, "Invalid or NULL fields in wdctl_user_auth");
             continue;
         }
 
         debug(LOG_DEBUG, "Parsed values - serial: %s, time: %s, mac: %s, nat: %s",
               serial ? serial : "", time_str, mac, nat);
-        uint32_t remaining_time = atoi(time_str);
-        uint16_t anti_nat = atoi(nat);
+        int parsed_time = atoi(time_str);
+        if (parsed_time < 0) parsed_time = 0;
+        uint32_t remaining_time = (uint32_t)parsed_time;
+        uint16_t anti_nat = (uint16_t)(atoi(nat) > 0 ? 1 : 0);
         if (remaining_time == 0) {
             client_snapshot_remove_trusted_mac(mac);
         } else {
-            client_snapshot_add_trusted_mac(mac, remaining_time, serial);
+            client_snapshot_add_trusted_mac(mac, remaining_time, serial ? serial : "");
             if (anti_nat) {
                 fw_add_anti_nat_permit_device(mac); 
             }

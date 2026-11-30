@@ -42,11 +42,11 @@ static int spawn_detached_argv(char *const argv[])
         _exit(127);
     }
 
-    if (waitpid(pid, NULL, 0) < 0) {
-        if (errno == ECHILD) {
-            /* Child process was already reaped by sigchld_handler */
-            return 0;
-        }
+    pid_t wrc;
+    do {
+        wrc = waitpid(pid, NULL, 0);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc < 0) {
         debug(LOG_ERR, "waitpid(%s) failed: %s", argv[0], strerror(errno));
         return -1;
     }

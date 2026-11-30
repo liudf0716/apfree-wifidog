@@ -37,17 +37,23 @@ logout_client(t_client *client)
 		snprintf(gw_id, sizeof(gw_id), "%s", client->gw_setting->gw_id);
 	}
 
+	t_client *dup = NULL;
 	LOCK_CLIENT_LIST();
 	t_client *live = client_list_find_by_client_id(id);
 	if (!live && mac[0]) {
 		live = client_list_find_by_mac(mac);
 	}
 	if (live) {
-		fw_deny(live);
+		dup = client_dup(live);
 		debug(LOG_INFO, "Client %s logged out locally", live->ip ? live->ip : mac);
 		client_list_delete(live);
 	}
 	UNLOCK_CLIENT_LIST();
+
+	if (dup) {
+		fw_deny(dup);
+		client_free_node(dup);
+	}
 
 	long_conn_publish_logout(gw_id[0] ? gw_id : NULL, mac[0] ? mac : NULL, ip[0] ? ip : NULL);
 }

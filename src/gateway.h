@@ -24,12 +24,6 @@ typedef struct {
 } redir_file_buffer_t;
 
 /**
- * @brief Handler for SIGCHLD signals
- * @param s Signal number
- */
-void sigchld_handler(int s);
-
-/**
  * @brief Appends restart arguments to program
  */
 void append_x_restartargv(void);
