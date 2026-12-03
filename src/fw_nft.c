@@ -437,8 +437,10 @@ generate_nft_wifidogx_init_script()
     t_gateway_setting *curr_gw = gw_settings;
     while(curr_gw) {
         fprintf(output_file, "add rule inet wifidogx prerouting iifname \"%s\" jump wifidogx_antinat\n", curr_gw->gw_interface);
-        fprintf(output_file, "add rule inet wifidogx prerouting iifname \"%s\" jump dstnat_wifidogx_outgoing\n", curr_gw->gw_interface);
-        fprintf(output_file, "add rule inet wifidogx forward iifname \"%s\" jump forward_wifidogx_wan\n", curr_gw->gw_interface);
+        if (curr_gw->auth_mode) {
+            fprintf(output_file, "add rule inet wifidogx prerouting iifname \"%s\" jump dstnat_wifidogx_outgoing\n", curr_gw->gw_interface);
+            fprintf(output_file, "add rule inet wifidogx forward iifname \"%s\" jump forward_wifidogx_wan\n", curr_gw->gw_interface);
+        }
         fprintf(output_file, "add rule inet wifidogx mangle_prerouting iifname \"%s\" jump mangle_prerouting_wifidogx_outgoing\n", curr_gw->gw_interface);
         fprintf(output_file, "add rule inet wifidogx mangle_postrouting oifname \"%s\" jump mangle_postrouting_wifidogx_incoming\n", curr_gw->gw_interface);
         curr_gw = curr_gw->next;
@@ -702,12 +704,15 @@ append_gw_rules(struct evbuffer *evb)
     }
 
     while(gw_settings) {
+        evbuffer_add_printf(evb, "add rule inet wifidogx prerouting iifname \"%s\" jump wifidogx_antinat\n", gw_settings->gw_interface);
         if (gw_settings->auth_mode) {
             debug(LOG_DEBUG, "add gateway %s to auth", gw_settings->gw_interface);
             if (gw_settings->gw_address_v4 && is_valid_ip(gw_settings->gw_address_v4))
                 evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_gateway { %s }\n", gw_settings->gw_address_v4);
             if (gw_settings->gw_address_v6 && is_valid_ip6(gw_settings->gw_address_v6))
                 evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_gateway_v6 { %s }\n", gw_settings->gw_address_v6);
+            evbuffer_add_printf(evb, "add rule inet wifidogx prerouting iifname \"%s\" jump dstnat_wifidogx_outgoing\n", gw_settings->gw_interface);
+            evbuffer_add_printf(evb, "add rule inet wifidogx forward iifname \"%s\" jump forward_wifidogx_wan\n", gw_settings->gw_interface);
         }
         gw_settings = gw_settings->next;
     }
@@ -730,6 +735,8 @@ nft_reload_gw()
 
     evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_gateway\n");
     evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_gateway_v6\n");
+    evbuffer_add_printf(evb, "flush chain inet wifidogx prerouting\n");
+    evbuffer_add_printf(evb, "flush chain inet wifidogx forward\n");
     LOCK_CONFIG();
     append_gw_rules(evb);
     UNLOCK_CONFIG();
