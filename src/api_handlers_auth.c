@@ -1645,23 +1645,65 @@ void handle_get_trusted_domains_request(json_object *j_req, api_transport_contex
     json_object_put(j_response);
 }
 
-void handle_sync_trusted_domain_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("sync_trusted_domain_response");
-    json_object *j_domains;
-
-    clear_trusted_domains();
-    uci_del_list_option("wifidogx", "common", "trusted_domains");
-
-    if (json_object_object_get_ex(j_req, "domains", &j_domains) && json_object_is_type(j_domains, json_type_array)) {
-        int array_len = json_object_array_length(j_domains);
-        for (int i = 0; i < array_len; i++) {
-            json_object *j_domain = json_object_array_get_idx(j_domains, i);
-            if (json_object_is_type(j_domain, json_type_string)) {
-                const char *domain_str = json_object_get_string(j_domain);
-                add_trusted_domains(domain_str);
-                uci_add_list_value("wifidogx", "common", "trusted_domains", domain_str);
+static bool
+validate_domain_array_elements(json_object *j_domains, json_object *j_response)
+{
+    size_t array_len = json_object_array_length(j_domains);
+    for (size_t i = 0; i < array_len; i++) {
+        json_object *j_domain = json_object_array_get_idx(j_domains, i);
+        if (!j_domain || !json_object_is_type(j_domain, json_type_string)) {
+            api_response_set_error(j_response, 400, "Domain list elements must be strings");
+            return false;
+        }
+        const char *s = json_object_get_string(j_domain);
+        if (!s || s[0] == '\0' || strlen(s) > 253) {
+            api_response_set_error(j_response, 400, "Invalid domain entry in 'domains' array");
+            return false;
+        }
+        for (const char *p = s; *p; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || c == '.' || c == '-' || c == '*')) {
+                api_response_set_error(j_response, 400, "Invalid character in domain entry");
+                return false;
             }
         }
+    }
+    return true;
+}
+
+void handle_sync_trusted_domain_request(json_object *j_req, api_transport_context_t *transport) {
+    json_object *j_response = api_response_new("sync_trusted_domain_response");
+    json_object *j_domains = NULL;
+
+    if (!j_req || !json_object_object_get_ex(j_req, "domains", &j_domains) ||
+        !json_object_is_type(j_domains, json_type_array)) {
+        api_response_set_error(j_response, 400, "Missing or invalid 'domains' array");
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
+    }
+
+    if (!validate_domain_array_elements(j_domains, j_response)) {
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
+    }
+
+    size_t array_len = json_object_array_length(j_domains);
+    uci_persistence_lock();
+    clear_trusted_domains();
+    for (size_t i = 0; i < array_len; i++) {
+        json_object *j_domain = json_object_array_get_idx(j_domains, i);
+        const char *domain_str = json_object_get_string(j_domain);
+        parse_user_trusted_domain_string(domain_str);
+    }
+    uci_persist_trusted_domains();
+    uci_persistence_unlock();
+
+    if (array_len > 0) {
+        parse_user_trusted_domain_list();
+    } else {
+        fw_refresh_user_domains_trusted();
     }
 
     api_response_set_success(j_response, "Trusted domains synchronized successfully");
@@ -1697,22 +1739,34 @@ void handle_get_trusted_wildcard_domains_request(json_object *j_req, api_transpo
 
 void handle_sync_trusted_wildcard_domains_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("sync_trusted_wildcard_domains_response");
-    json_object *j_domains;
+    json_object *j_domains = NULL;
 
-    clear_trusted_wildcard_domains();
-    uci_del_list_option("wifidogx", "common", "trusted_wildcard_domains");
-
-    if (json_object_object_get_ex(j_req, "domains", &j_domains) && json_object_is_type(j_domains, json_type_array)) {
-        int array_len = json_object_array_length(j_domains);
-        for (int i = 0; i < array_len; i++) {
-            json_object *j_domain = json_object_array_get_idx(j_domains, i);
-            if (json_object_is_type(j_domain, json_type_string)) {
-                const char *domain_str = json_object_get_string(j_domain);
-                add_trusted_wildcard_domains(domain_str);
-                uci_add_list_value("wifidogx", "common", "trusted_wildcard_domains", domain_str);
-            }
-        }
+    if (!j_req || !json_object_object_get_ex(j_req, "domains", &j_domains) ||
+        !json_object_is_type(j_domains, json_type_array)) {
+        api_response_set_error(j_response, 400, "Missing or invalid 'domains' array");
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
     }
+
+    if (!validate_domain_array_elements(j_domains, j_response)) {
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
+    }
+
+    size_t array_len = json_object_array_length(j_domains);
+    uci_persistence_lock();
+    clear_trusted_wildcard_domains();
+    for (size_t i = 0; i < array_len; i++) {
+        json_object *j_domain = json_object_array_get_idx(j_domains, i);
+        const char *domain_str = json_object_get_string(j_domain);
+        parse_trusted_wildcard_domain_string(domain_str);
+    }
+    uci_persist_trusted_wildcard_domains();
+    uci_persistence_unlock();
+
+    fw_set_wildcard_domains_trusted();
 
     api_response_set_success(j_response, "Trusted wildcard domains synchronized successfully");
     send_json_response(transport, j_response);
@@ -1801,8 +1855,7 @@ build_normalized_mac_csv(json_object *j_macs, size_t *out_added, json_object *j_
 }
 
 static int
-sync_mac_list_common(json_object *j_macs, const char *uci_opt, bool is_trusted,
-                     json_object *j_response)
+sync_mac_list_common(json_object *j_macs, bool is_trusted, json_object *j_response)
 {
     /* Validate all MAC entries first before clearing existing config/UCI */
     size_t added = 0;
@@ -1811,25 +1864,32 @@ sync_mac_list_common(json_object *j_macs, const char *uci_opt, bool is_trusted,
         return -1;
     }
 
-    if (is_trusted)
-        clear_trusted_maclist();
-    else
-        clear_untrusted_mac_list();
-
-    uci_del_list_option("wifidogx", "common", uci_opt);
-
-    if (added > 0) {
-        char *copy = safe_strdup(buf);
-        char *saveptr = NULL;
-        for (char *tok = strtok_r(copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
-            uci_add_list_value("wifidogx", "common", uci_opt, tok);
+    uci_persistence_lock();
+    if (is_trusted) {
+        clear_trusted_mac_list();
+        if (added > 0) {
+            parse_trusted_mac_list(buf);
         }
-        free(copy);
-
-        if (is_trusted)
-            add_trusted_maclist(buf);
-        else
+        uci_persist_trusted_maclist();
+    } else {
+        clear_untrusted_mac_list();
+        if (added > 0) {
             parse_untrusted_mac_list(buf);
+        }
+        uci_persist_untrusted_maclist();
+    }
+    uci_persistence_unlock();
+
+    if (is_trusted) {
+        fw_clear_trusted_maclist();
+        if (added > 0) {
+            fw_set_trusted_maclist();
+        }
+    } else {
+        fw_clear_untrusted_maclist();
+        if (added > 0) {
+            fw_set_untrusted_maclist();
+        }
     }
 
     free(buf);
@@ -1840,12 +1900,16 @@ void handle_sync_trusted_mac_request(json_object *j_req, api_transport_context_t
     json_object *j_response = api_response_new("sync_trusted_mac_response");
     json_object *j_macs = NULL;
 
-    if (!j_req ||
-        ((!json_object_object_get_ex(j_req, "macs", &j_macs) || !json_object_is_type(j_macs, json_type_array)) &&
-         (!json_object_object_get_ex(j_req, "values", &j_macs) || !json_object_is_type(j_macs, json_type_array)))) {
-        clear_trusted_maclist();
-        uci_del_list_option("wifidogx", "common", "trusted_macs");
-    } else if (sync_mac_list_common(j_macs, "trusted_macs", true, j_response) != 0) {
+    bool has_macs = j_req && json_object_object_get_ex(j_req, "macs", &j_macs);
+    bool has_vals = !has_macs && j_req && json_object_object_get_ex(j_req, "values", &j_macs);
+    if ((!has_macs && !has_vals) || !j_macs || !json_object_is_type(j_macs, json_type_array)) {
+        api_response_set_error(j_response, 400, "Missing or invalid 'macs' array");
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
+    }
+
+    if (sync_mac_list_common(j_macs, true, j_response) != 0) {
         send_json_response(transport, j_response);
         json_object_put(j_response);
         return;
@@ -1888,9 +1952,13 @@ void handle_sync_untrusted_mac_request(json_object *j_req, api_transport_context
     json_object *j_macs = NULL;
 
     if (!j_req || !json_object_object_get_ex(j_req, "macs", &j_macs) || !json_object_is_type(j_macs, json_type_array)) {
-        clear_untrusted_mac_list();
-        uci_del_list_option("wifidogx", "common", "untrust_macs");
-    } else if (sync_mac_list_common(j_macs, "untrust_macs", false, j_response) != 0) {
+        api_response_set_error(j_response, 400, "Missing or invalid 'macs' array");
+        send_json_response(transport, j_response);
+        json_object_put(j_response);
+        return;
+    }
+
+    if (sync_mac_list_common(j_macs, false, j_response) != 0) {
         send_json_response(transport, j_response);
         json_object_put(j_response);
         return;

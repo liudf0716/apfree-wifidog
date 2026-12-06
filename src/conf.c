@@ -13,6 +13,7 @@
 #include "util.h"
 #include "wd_util.h"
 #include "roam_sync.h"
+#include "uci_helper.h"
 
 /** @internal
  * Holds the current configuration of the gateway */
@@ -2662,4 +2663,165 @@ bool
 is_portal_auth_disabled(void)
 {
 	return config.disable_portal_auth == 1;
+}
+
+int
+uci_sync_list_option(const char *package, const char *section, const char *option,
+                     const char *const *values, size_t count)
+{
+	if (!package || !section || !option || (count > 0 && !values)) {
+		return -1;
+	}
+
+	uci_persistence_lock();
+	int rc = uci_del_list_option(package, section, option);
+	for (size_t i = 0; i < count; i++) {
+		if (values[i] && values[i][0] != '\0') {
+			if (uci_add_list_value(package, section, option, values[i]) != 0) {
+				rc = -1;
+			}
+		}
+	}
+	uci_persistence_unlock();
+	return rc;
+}
+
+static void
+free_uci_string_snapshot(char **items, size_t count)
+{
+	if (!items) {
+		return;
+	}
+	for (size_t i = 0; i < count; i++) {
+		free(items[i]);
+	}
+	free(items);
+}
+
+int
+uci_persist_trusted_maclist(void)
+{
+	uci_persistence_lock();
+
+	char **items = NULL;
+	size_t count = 0;
+	LOCK_CONFIG();
+	for (const t_trusted_mac *m = config.trustedmaclist; m; m = m->next) {
+		if (m->mac && m->mac[0] != '\0') {
+			count++;
+		}
+	}
+	if (count > 0) {
+		items = safe_malloc(count * sizeof(char *));
+		size_t idx = 0;
+		for (const t_trusted_mac *m = config.trustedmaclist; m && idx < count; m = m->next) {
+			if (m->mac && m->mac[0] != '\0') {
+				items[idx++] = safe_strdup(m->mac);
+			}
+		}
+		count = idx;
+	}
+	UNLOCK_CONFIG();
+
+	int rc = uci_sync_list_option("wifidogx", "common", "trusted_macs",
+				      (const char *const *)items, count);
+	free_uci_string_snapshot(items, count);
+	uci_persistence_unlock();
+	return rc;
+}
+
+int
+uci_persist_untrusted_maclist(void)
+{
+	uci_persistence_lock();
+
+	char **items = NULL;
+	size_t count = 0;
+	LOCK_CONFIG();
+	for (const t_untrusted_mac *m = config.mac_blacklist; m; m = m->next) {
+		if (m->mac && m->mac[0] != '\0') {
+			count++;
+		}
+	}
+	if (count > 0) {
+		items = safe_malloc(count * sizeof(char *));
+		size_t idx = 0;
+		for (const t_untrusted_mac *m = config.mac_blacklist; m && idx < count; m = m->next) {
+			if (m->mac && m->mac[0] != '\0') {
+				items[idx++] = safe_strdup(m->mac);
+			}
+		}
+		count = idx;
+	}
+	UNLOCK_CONFIG();
+
+	int rc = uci_sync_list_option("wifidogx", "common", "untrust_macs",
+				      (const char *const *)items, count);
+	free_uci_string_snapshot(items, count);
+	uci_persistence_unlock();
+	return rc;
+}
+
+int
+uci_persist_trusted_domains(void)
+{
+	uci_persistence_lock();
+
+	char **items = NULL;
+	size_t count = 0;
+	LOCK_DOMAIN();
+	for (const t_domain_trusted *d = config.domains_trusted; d; d = d->next) {
+		if (d->domain && d->domain[0] != '\0' && strcmp(d->domain, "iplist") != 0) {
+			count++;
+		}
+	}
+	if (count > 0) {
+		items = safe_malloc(count * sizeof(char *));
+		size_t idx = 0;
+		for (const t_domain_trusted *d = config.domains_trusted; d && idx < count; d = d->next) {
+			if (d->domain && d->domain[0] != '\0' && strcmp(d->domain, "iplist") != 0) {
+				items[idx++] = safe_strdup(d->domain);
+			}
+		}
+		count = idx;
+	}
+	UNLOCK_DOMAIN();
+
+	int rc = uci_sync_list_option("wifidogx", "common", "trusted_domains",
+				      (const char *const *)items, count);
+	free_uci_string_snapshot(items, count);
+	uci_persistence_unlock();
+	return rc;
+}
+
+int
+uci_persist_trusted_wildcard_domains(void)
+{
+	uci_persistence_lock();
+
+	char **items = NULL;
+	size_t count = 0;
+	LOCK_DOMAIN();
+	for (const t_domain_trusted *d = config.wildcard_domains_trusted; d; d = d->next) {
+		if (d->domain && d->domain[0] != '\0') {
+			count++;
+		}
+	}
+	if (count > 0) {
+		items = safe_malloc(count * sizeof(char *));
+		size_t idx = 0;
+		for (const t_domain_trusted *d = config.wildcard_domains_trusted; d && idx < count; d = d->next) {
+			if (d->domain && d->domain[0] != '\0') {
+				items[idx++] = safe_strdup(d->domain);
+			}
+		}
+		count = idx;
+	}
+	UNLOCK_DOMAIN();
+
+	int rc = uci_sync_list_option("wifidogx", "common", "trusted_wildcard_domains",
+				      (const char *const *)items, count);
+	free_uci_string_snapshot(items, count);
+	uci_persistence_unlock();
+	return rc;
 }

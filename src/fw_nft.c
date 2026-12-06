@@ -12,7 +12,9 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
 
@@ -230,8 +232,8 @@ const char *nft_wifidogx_init_script[] = {
     "add set inet wifidogx set_wifidogx_wildcard_trust_domains_v6 { type ipv6_addr; }",
     "add set inet wifidogx set_wifidogx_inner_trust_domains { type ipv4_addr; }",
     "add set inet wifidogx set_wifidogx_inner_trust_domains_v6 { type ipv6_addr; }",
-    "add set inet wifidogx set_wifidogx_bypass_clients { type ipv4_addr; flags interval; }",
-    "add set inet wifidogx set_wifidogx_bypass_clients_v6 { type ipv6_addr; flags interval; }",
+    "add set inet wifidogx set_wifidogx_bypass_clients { type ipv4_addr; flags interval; auto-merge; }",
+    "add set inet wifidogx set_wifidogx_bypass_clients_v6 { type ipv6_addr; flags interval; auto-merge; }",
     "add set inet wifidogx set_wifidogx_trust_clients_out { type ether_addr; flags timeout; timeout 1d; counter; }",
     "add set inet wifidogx set_wifidogx_tmp_trust_clients { type ether_addr; flags timeout; timeout 1m; counter; }",
     "add set inet wifidogx set_wifidogx_untrust_macs { type ether_addr; flags timeout; timeout 30m; counter; }",
@@ -480,6 +482,8 @@ nftables_write_and_wait(int write_fd, pid_t pid, const char *nft_cmd)
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+static pthread_mutex_t s_nft_exec_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static int
 nftables_exec_script(const char *nft_cmd)
 {
@@ -490,16 +494,22 @@ nftables_exec_script(const char *nft_cmd)
 		return 1;
 	}
 
+	pthread_mutex_lock(&s_nft_exec_mutex);
+
 	if (pipe(pipefd) < 0) {
+		pthread_mutex_unlock(&s_nft_exec_mutex);
 		debug(LOG_ERR, "nft pipe() failed: %s", strerror(errno));
 		return 1;
 	}
+	(void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+	(void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
 
 	pid = fork();
 	if (pid < 0) {
 		debug(LOG_ERR, "nft fork() failed: %s", strerror(errno));
 		close(pipefd[0]);
 		close(pipefd[1]);
+		pthread_mutex_unlock(&s_nft_exec_mutex);
 		return 1;
 	}
 
@@ -512,6 +522,8 @@ nftables_exec_script(const char *nft_cmd)
 				_exit(127);
 			}
 			close(pipefd[0]);
+		} else {
+			(void)fcntl(STDIN_FILENO, F_SETFD, 0);
 		}
 		if (fw_quiet) {
 			close(STDERR_FILENO);
@@ -521,7 +533,9 @@ nftables_exec_script(const char *nft_cmd)
 	}
 
 	close(pipefd[0]);
-	return nftables_write_and_wait(pipefd[1], pid, nft_cmd);
+	int rc = nftables_write_and_wait(pipefd[1], pid, nft_cmd);
+	pthread_mutex_unlock(&s_nft_exec_mutex);
+	return rc;
 }
 
 static int
@@ -540,7 +554,9 @@ nftables_load_file(const char *path)
 	argv[2] = (char *)path;
 	argv[3] = NULL;
 	debug(LOG_DEBUG, "Executing nft -f %s", path);
+	pthread_mutex_lock(&s_nft_exec_mutex);
 	rc = execute_argv(argv, fw_quiet);
+	pthread_mutex_unlock(&s_nft_exec_mutex);
 	if (rc != 0) {
 		if (fw_quiet == 0)
 			debug(LOG_ERR, "nft -f failed(%d): %s", rc, path);
@@ -746,13 +762,72 @@ nft_reload_gw()
 }
 
 
-static void
-nft_set_ext_interface()
+static bool
+is_valid_ip_or_cidr_v4(const char *entry)
 {
+    if (!entry || entry[0] == '\0')
+        return false;
+
+    const char *slash = strchr(entry, '/');
+    if (!slash)
+        return is_valid_ip(entry);
+
+    size_t addr_len = (size_t)(slash - entry);
+    if (addr_len == 0 || addr_len >= INET_ADDRSTRLEN)
+        return false;
+
+    char addr_buf[INET_ADDRSTRLEN];
+    memcpy(addr_buf, entry, addr_len);
+    addr_buf[addr_len] = '\0';
+    if (!is_valid_ip(addr_buf))
+        return false;
+
+    const char *plen_str = slash + 1;
+    if (*plen_str == '\0')
+        return false;
+    char *endp = NULL;
+    long plen = strtol(plen_str, &endp, 10);
+    return endp && *endp == '\0' && plen >= 0 && plen <= 32;
+}
+
+static bool
+is_valid_ip_or_cidr_v6(const char *entry)
+{
+    if (!entry || entry[0] == '\0')
+        return false;
+
+    const char *slash = strchr(entry, '/');
+    if (!slash)
+        return is_valid_ip6(entry);
+
+    size_t addr_len = (size_t)(slash - entry);
+    if (addr_len == 0 || addr_len >= INET6_ADDRSTRLEN)
+        return false;
+
+    char addr_buf[INET6_ADDRSTRLEN];
+    memcpy(addr_buf, entry, addr_len);
+    addr_buf[addr_len] = '\0';
+    if (!is_valid_ip6(addr_buf))
+        return false;
+
+    const char *plen_str = slash + 1;
+    if (*plen_str == '\0')
+        return false;
+    char *endp = NULL;
+    long plen = strtol(plen_str, &endp, 10);
+    return endp && *endp == '\0' && plen >= 0 && plen <= 128;
+}
+
+static void
+append_ext_interface_bypass_rules(struct evbuffer *evb)
+{
+    if (!evb)
+        return;
+
     char *ext_if = NULL;
     LOCK_CONFIG();
     s_config *config = config_get_config();
-    if (config->external_interface)
+    if (config && config->external_interface)
         ext_if = safe_strdup(config->external_interface);
     UNLOCK_CONFIG();
 
@@ -761,25 +836,55 @@ nft_set_ext_interface()
         return;
     }
 
-    // get ext_interface's ip address
-    char *ip = get_iface_ip(ext_if);
-    if (ip == NULL) {
-        debug(LOG_ERR, "get_iface_ip [%s] failed", ext_if);
-        free(ext_if);
-        return;
+    char *ip4 = get_iface_ip(ext_if);
+    if (ip4 && is_valid_ip(ip4)) {
+        evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_bypass_clients { %s }\n", ip4);
+    } else {
+        debug(LOG_DEBUG, "get_iface_ip [%s] unavailable", ext_if);
     }
-    nftables_do_command("add element inet wifidogx set_wifidogx_bypass_clients { %s }", ip);
-    free(ip);
+    free(ip4);
 
-    ip = get_iface_ip6(ext_if);
-    if (ip == NULL) {
-        debug(LOG_ERR, "get_iface_ip6 [%s] failed", ext_if);
-        free(ext_if);
+    char *ip6 = get_iface_ip6(ext_if);
+    if (ip6 && is_valid_ip6(ip6)) {
+        evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_bypass_clients_v6 { %s }\n", ip6);
+    } else {
+        debug(LOG_DEBUG, "get_iface_ip6 [%s] unavailable", ext_if);
+    }
+    free(ip6);
+    free(ext_if);
+}
+
+void
+nft_fw_refresh_bypass_clients(const char *const *entries, size_t count)
+{
+    NFT_WIFIDOGX_BYPASS_MODE();
+
+    if (is_portal_auth_disabled()) {
+        debug(LOG_DEBUG, "Portal authentication is disabled, skip refresh_bypass_clients operation");
         return;
     }
-    nftables_do_command("add element inet wifidogx set_wifidogx_bypass_clients_v6 { %s }", ip);
-    free(ip);
-    free(ext_if);
+
+    struct evbuffer *evb = evbuffer_new();
+    if (!evb)
+        return;
+
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_bypass_clients\n");
+    evbuffer_add_printf(evb, "flush set inet wifidogx set_wifidogx_bypass_clients_v6\n");
+    append_ext_interface_bypass_rules(evb);
+
+    for (size_t i = 0; i < count; i++) {
+        const char *entry = entries ? entries[i] : NULL;
+        if (!entry || entry[0] == '\0')
+            continue;
+        if (is_valid_ip_or_cidr_v4(entry)) {
+            evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_bypass_clients { %s }\n", entry);
+        } else if (is_valid_ip_or_cidr_v6(entry)) {
+            evbuffer_add_printf(evb, "add element inet wifidogx set_wifidogx_bypass_clients_v6 { %s }\n", entry);
+        }
+    }
+
+    nftables_exec_evbuffer(evb);
+    evbuffer_free(evb);
 }
 
 int
@@ -2273,12 +2378,13 @@ nft_fw_init()
 
 	generate_nft_wifidogx_init_script();
 	nft_do_init_script_command();
-    nft_set_ext_interface();
 
     struct evbuffer *evb = evbuffer_new();
     if (!evb) {
         return 1;
     }
+
+    append_ext_interface_bypass_rules(evb);
 
     char (*trusted_macs)[18] = NULL;
     size_t trusted_count = 0;

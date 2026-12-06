@@ -3,7 +3,11 @@
 #ifndef _UCI_HELPER_H_
 #define _UCI_HELPER_H_
 
+#include <stddef.h>
 #include <uci.h>
+
+void uci_persistence_lock(void);
+void uci_persistence_unlock(void);
 
 int uci_open_package(const char *package_name, struct uci_context **ctx_out, struct uci_package **pkg_out);
 void uci_close_package(struct uci_context *ctx, struct uci_package *pkg);
@@ -21,5 +25,12 @@ int uci_set_value(const char *package, const char *section, const char *option, 
 int uci_del_value(const char *package, const char *section, const char *option);
 int uci_add_list_value(const char *package, const char *section, const char *option, const char *value);
 int uci_del_list_option(const char *package, const char *section, const char *option);
+
+int uci_sync_list_option(const char *package, const char *section, const char *option,
+                         const char *const *values, size_t count);
+int uci_persist_trusted_maclist(void);
+int uci_persist_untrusted_maclist(void);
+int uci_persist_trusted_domains(void);
+int uci_persist_trusted_wildcard_domains(void);
 
 #endif /* _UCI_HELPER_H_ */
