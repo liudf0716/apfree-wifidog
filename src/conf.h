@@ -129,6 +129,8 @@ typedef enum auth_server_mode_t_ {
 	AUTH_MODE_BYPASS,
 	AUTH_MODE_LOCAL
 } t_auth_server_mode;
+_Static_assert(AUTH_MODE_CLOUD == 0 && AUTH_MODE_BYPASS == 1 && AUTH_MODE_LOCAL == 2,
+               "t_auth_server_mode wire ABI");
 
 /** Mutex declarations */
 extern pthread_mutex_t config_mutex;
@@ -301,7 +303,7 @@ typedef struct {
 
 	/* Portal session ticket (P2 dual-track compatible) */
 	char *portal_ticket_secret;   /* hex or raw; NULL => auto-generate in memory */
-	int portal_ticket_ttl;        /* seconds, default 300 */
+	int portal_ticket_ttl;        /* seconds, default 100 */
 	int portal_ticket_store_max;  /* max pending tickets in memory, default 1024 */
 	short portal_ticket_strict_ip;/* 1: require ARP(ip)==mac at allow time */
 	short portal_ticket_required; /* 1: reject auth without ticket (Phase 2) */

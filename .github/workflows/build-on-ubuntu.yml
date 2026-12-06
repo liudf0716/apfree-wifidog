@@ -1,6 +1,11 @@
 name: compile apfree-wifidog in ubuntu system
 
 on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
   workflow_dispatch:
     inputs:
       firewall:
@@ -21,17 +26,22 @@ jobs:
 
     steps:
     - name: Checkout changes
-      uses: actions/checkout@v2
-    
+      uses: actions/checkout@v4
+
     - name: install other depend lib
       run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libjson-c-dev
-          sudo apt-get install -y libevent-dev
-          sudo apt-get install -y libnftnl-dev libmnl-dev
-          sudo apt-get install -y libnetfilter-queue-dev
-          sudo apt-get install -y libmosquitto-dev
-    
+        sudo apt-get update -y
+        sudo apt-get install -y \
+          libjson-c-dev \
+          libevent-dev \
+          libssl-dev \
+          libbpf-dev \
+          libnftnl-dev \
+          libmnl-dev \
+          libnetfilter-queue-dev \
+          libmosquitto-dev \
+          python3
+
     - name: install libubox for apfree wifidog
       run: |
         git clone https://github.com/liudf0716/libubox.git
@@ -57,16 +67,16 @@ jobs:
         ./configure --disable-nftables
         make
         sudo make install
-    
-    - name: compile apfree-wifidog
+
+    - name: compile and test apfree-wifidog
       run: |
-        mkdir -p build
-        cd build
         if [ "${{ github.event.inputs.firewall }}" = "fw3" ]; then
-          cmake -DAW_FW3=ON ..
+          cmake -S . -B build -DAW_FW3=ON
+          cmake --build build -j4
         else
-          cmake ..
+          cmake -S . -B build -DBUILD_TESTING=ON
+          cmake --build build -j4
+          ctest --test-dir build --output-on-failure
         fi
-        make
-        ldd src/wifidogx
-        ldd src/wdctlx
+        ldd build/src/wifidogx
+        ldd build/src/wdctlx

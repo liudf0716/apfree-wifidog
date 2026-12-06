@@ -17,6 +17,8 @@
 #define PORTAL_TICKET_DEFAULT_TTL   100
 #define PORTAL_TICKET_DEFAULT_STORE_MAX 1024
 #define PORTAL_TICKET_CLOCK_SKEW    60
+_Static_assert(PORTAL_TICKET_DEFAULT_TTL == 100 && PORTAL_TICKET_DEFAULT_STORE_MAX == 1024,
+               "portal_ticket defaults must match config_init");
 
 typedef struct portal_ticket_payload {
     int  v;

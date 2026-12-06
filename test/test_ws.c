@@ -260,6 +260,19 @@ test_ws_framing_overflow_and_publish(void)
 	EXPECT_EQ_INT((long long)frame_count, 40, "all 40 cross-thread ws_publish_text messages sent cleanly");
 	EXPECT_TRUE(strstr(decoded, "\"worker\":3,\"seq\":9") != NULL, "published payload intact");
 
+	/* 2b. Downlink message without 'op' (e.g. legacy 'type'-only) MUST return 400 error */
+	process_ws_msg(pair[0], "{\"type\":\"get_status\",\"req_id\":99}");
+	for (int i = 0; i < 4; i++) {
+		event_base_loop(base, EVLOOP_NONBLOCK);
+	}
+	char err_decoded[2048];
+	size_t err_frames = 0;
+	decode_client_text_frames(server_in, err_decoded, sizeof(err_decoded), &err_frames);
+	EXPECT_EQ_INT((long long)err_frames, 1, "missing-op downlink message emits 1 error frame");
+	EXPECT_TRUE(strstr(err_decoded, "Missing 'op' field") != NULL &&
+		    strstr(err_decoded, "400") != NULL,
+		    "missing-op downlink message returns code 400 error");
+
 	/* 3. RFC 6455: Control frame with payload length 126 MUST be rejected with 1002 + reconnect */
 	ws_reconnect_requested = 0;
 	unsigned char bad_ctrl[2 + 2] = { 0x89, 126, 0x00, 0x7E }; /* PING with len=126 */
