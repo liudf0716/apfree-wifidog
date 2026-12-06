@@ -18,6 +18,10 @@ set(src_apfreewifidog
 	bpf_qos.c
 )
 
+if(USE_UCI_COMPAT)
+	list(APPEND src_apfreewifidog uci_compat.c)
+endif()
+
 set(src_fw3
 	fw_iptables.c fw3_iptc.c ipset.c
 )
@@ -48,7 +52,12 @@ if(HAVE_LIBBPF)
 endif()
 
 # Set compiler flags
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall --std=gnu99 -Wmissing-declarations")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} --std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wmissing-declarations -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion -Werror=return-type -Werror=format-security")
+if(AW_SANITIZE)
+	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=address,undefined -fno-omit-frame-pointer -g")
+	set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address,undefined")
+	message(STATUS "Building with ASan and UBSan enabled")
+endif()
 if(AW_DEBUG)
 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ggdb")
 	message(STATUS "Building in DEBUG mode")
@@ -254,4 +263,32 @@ target_link_libraries(test_mqtt PRIVATE
 	${CURL_LIBRARIES}
 )
 add_test(NAME mqtt COMMAND test_mqtt)
+
+add_executable(test_protocol_contracts
+	${CMAKE_SOURCE_DIR}/test/test_protocol_contracts.c
+	${src_apfreewifidog_no_main}
+	${fw_source}
+)
+target_include_directories(test_protocol_contracts PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_SOURCE_DIR}/include
+	${JSONC_INCLUDE_DIRS}
+	${UCI_INCLUDE_DIRS}
+	${LIBEVENT_INCLUDE_DIRS}
+	${OPENSSL_INCLUDE_DIRS}
+	${MOSQUITTO_INCLUDE_DIRS}
+)
+target_link_libraries(test_protocol_contracts PRIVATE
+	${_test_wrap_flags}
+	${common_libs}
+	${fw_libs}
+	${CURL_LIBRARIES}
+)
+add_test(NAME protocol_contracts COMMAND test_protocol_contracts)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(
+	NAME config_and_nft_lint
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/test/check_configs_and_nft.py ${CMAKE_SOURCE_DIR}
+)
 endif()

@@ -18,6 +18,9 @@ typedef enum {
     AUTH_VALIDATION_FAILED = 6,
     AUTH_LOCKED = 254
 } t_authcode;
+_Static_assert(AUTH_ERROR == -1 && AUTH_DENIED == 0 && AUTH_ALLOWED == 1 &&
+               AUTH_VALIDATION == 5 && AUTH_VALIDATION_FAILED == 6 && AUTH_LOCKED == 254,
+               "t_authcode wire ABI");
 
 typedef struct _t_authresponse {
     t_authcode authcode;

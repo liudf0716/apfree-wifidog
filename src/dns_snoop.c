@@ -108,6 +108,8 @@ struct captive_domain_value {
 	uint8_t learned;  /* 1 = real IP learned from upstream response */
 	uint8_t pad[3];
 };
+_Static_assert(CAPTIVE_DOMAIN_KEY_LEN == 64 && sizeof(struct captive_domain_value) == 8,
+               "captive_domain_map ABI must match aw-bpf");
 
 static pthread_mutex_t preload_thread_lock = PTHREAD_MUTEX_INITIALIZER;
 static int preload_thread_running = 0;
