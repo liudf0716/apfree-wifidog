@@ -7,6 +7,7 @@
 #ifndef _FW_NFT_H
 #define _FW_NFT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /**
@@ -85,5 +86,6 @@ void nft_fw_del_untrusted_mac(const char *mac);
 void nft_fw_add_anti_nat_permit(const char *mac);
 void nft_fw_del_anti_nat_permit(const char *mac);
 void nft_fw_set_anti_nat_permit();
+void nft_fw_refresh_bypass_clients(const char *const *entries, size_t count);
 
 #endif

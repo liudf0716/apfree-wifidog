@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <linux/netfilter.h>
@@ -39,6 +40,7 @@
 #include "../src/api_handlers_internal.h"
 #include "../src/dns_snoop.h"
 #include "../src/uci_helper.h"
+#include "../src/wdctlx_thread.h"
 #include "aw_bpf_compat.h"
 
 #ifdef HAVE_LIBBPF
@@ -111,14 +113,73 @@ ssize_t __wrap_mnl_socket_recvfrom(const struct mnl_socket *nl, void *buf, size_
 int __wrap_mnl_socket_close(struct mnl_socket *nl);
 
 static uint32_t g_last_nlh_seq = 0;
+static char g_nft_capture_path[256] = {0};
+
+static int g_uci_race_check_enabled = 0;
+static int g_uci_active_writers = 0;
+static int g_uci_max_concurrent = 0;
+static pthread_mutex_t g_mock_uci_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_mock_uci_trusted_macs[64][24];
+static size_t g_mock_uci_trusted_macs_count = 0;
+
+static void
+uci_mock_enter_writer(void)
+{
+	if (!g_uci_race_check_enabled)
+		return;
+	int cur = __atomic_add_fetch(&g_uci_active_writers, 1, __ATOMIC_SEQ_CST);
+	int prev_max = __atomic_load_n(&g_uci_max_concurrent, __ATOMIC_SEQ_CST);
+	while (cur > prev_max &&
+	       !__atomic_compare_exchange_n(&g_uci_max_concurrent, &prev_max, cur,
+					    false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+	}
+	usleep(100);
+}
+
+static void
+uci_mock_leave_writer(void)
+{
+	if (!g_uci_race_check_enabled)
+		return;
+	__atomic_sub_fetch(&g_uci_active_writers, 1, __ATOMIC_SEQ_CST);
+}
 
 int
 __wrap_execvp(const char *file, char *const argv[])
 {
-	(void)argv;
 	if (!file)
 		_exit(127);
-	if (strcmp(file, "nft") == 0 || strcmp(file, "aw-bpfctl") == 0 || strcmp(file, "uci") == 0) {
+	if (strcmp(file, "nft") == 0) {
+		if (g_nft_capture_path[0] != '\0') {
+			FILE *fp = __real_fopen(g_nft_capture_path, "a");
+			if (fp) {
+				if (argv && argv[1] && strcmp(argv[1], "-f") == 0 &&
+				    argv[2] && strcmp(argv[2], "-") != 0) {
+					FILE *in = __real_fopen(argv[2], "r");
+					if (in) {
+						char buf[512];
+						size_t n;
+						while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+							fwrite(buf, 1, n, fp);
+						fclose(in);
+					}
+				} else {
+					char buf[512];
+					ssize_t n;
+					while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0)
+						fwrite(buf, 1, (size_t)n, fp);
+				}
+				fwrite("\n---NFT_BATCH_END---\n", 1, 21, fp);
+				fclose(fp);
+			}
+		} else {
+			char sink[512];
+			while (read(STDIN_FILENO, sink, sizeof(sink)) > 0) {
+			}
+		}
+		_exit(0);
+	}
+	if (strcmp(file, "aw-bpfctl") == 0 || strcmp(file, "uci") == 0) {
 		char sink[512];
 		while (read(STDIN_FILENO, sink, sizeof(sink)) > 0) {
 		}
@@ -181,21 +242,43 @@ int __wrap_uci_get_value(const char *p, const char *s, const char *o, char *v, i
 int __wrap_uci_set_value(const char *p, const char *s, const char *o, const char *v)
 {
 	(void)p; (void)s; (void)o; (void)v;
+	uci_mock_enter_writer();
+	uci_mock_leave_writer();
 	return 0;
 }
 int __wrap_uci_del_value(const char *p, const char *s, const char *o)
 {
 	(void)p; (void)s; (void)o;
+	uci_mock_enter_writer();
+	uci_mock_leave_writer();
 	return 0;
 }
 int __wrap_uci_add_list_value(const char *p, const char *s, const char *o, const char *v)
 {
-	(void)p; (void)s; (void)o; (void)v;
+	(void)p; (void)s;
+	uci_mock_enter_writer();
+	if (o && strcmp(o, "trusted_macs") == 0 && v) {
+		pthread_mutex_lock(&g_mock_uci_state_lock);
+		if (g_mock_uci_trusted_macs_count < 64) {
+			snprintf(g_mock_uci_trusted_macs[g_mock_uci_trusted_macs_count],
+				 sizeof(g_mock_uci_trusted_macs[0]), "%s", v);
+			g_mock_uci_trusted_macs_count++;
+		}
+		pthread_mutex_unlock(&g_mock_uci_state_lock);
+	}
+	uci_mock_leave_writer();
 	return 0;
 }
 int __wrap_uci_del_list_option(const char *p, const char *s, const char *o)
 {
-	(void)p; (void)s; (void)o;
+	(void)p; (void)s;
+	uci_mock_enter_writer();
+	if (o && strcmp(o, "trusted_macs") == 0) {
+		pthread_mutex_lock(&g_mock_uci_state_lock);
+		g_mock_uci_trusted_macs_count = 0;
+		pthread_mutex_unlock(&g_mock_uci_state_lock);
+	}
+	uci_mock_leave_writer();
 	return 0;
 }
 
@@ -883,6 +966,291 @@ test_captive_domain_wire_key(void)
 #endif
 }
 
+/* ============================================================================
+ * 6. P4-AW-1: Strict sync_* Missing/Non-Array Field Rejection Without Clearing
+ * ============================================================================ */
+
+static void
+test_sync_handlers_strict_validation(void)
+{
+	s_config *cfg = config_get_config();
+	api_transport_context_t t;
+
+	clear_trusted_domains();
+	clear_trusted_wildcard_domains();
+	clear_trusted_mac_list();
+	clear_untrusted_mac_list();
+
+	parse_user_trusted_domain_string("keep.example.com");
+	parse_trusted_wildcard_domain_string(".keepwild.example.com");
+	parse_trusted_mac_list("aa:bb:cc:dd:ee:01");
+	parse_untrusted_mac_list("aa:bb:cc:dd:ee:02");
+
+	const char *bad_domain_payloads[] = {
+		"{}",
+		"{\"domains\":\"keep.example.com\"}",
+		"{\"domains\":123}",
+		"{\"domains\":[\"bad space.example.com\"]}"
+	};
+	for (size_t i = 0; i < sizeof(bad_domain_payloads) / sizeof(bad_domain_payloads[0]); i++) {
+		json_object *req = json_tokener_parse(bad_domain_payloads[i]);
+		init_mock_transport(&t, NULL);
+		handle_sync_trusted_domain_request(req, &t);
+		EXPECT_TRUE(strstr(g_resp_buf, "\"code\": 400") != NULL ||
+			    strstr(g_resp_buf, "\"code\":400") != NULL,
+			    "sync_trusted_domain rejects missing/invalid domains array with 400");
+		reset_mock_transport(&t);
+
+		init_mock_transport(&t, NULL);
+		handle_sync_trusted_wildcard_domains_request(req, &t);
+		EXPECT_TRUE(strstr(g_resp_buf, "\"code\": 400") != NULL ||
+			    strstr(g_resp_buf, "\"code\":400") != NULL,
+			    "sync_trusted_wildcard_domains rejects missing/invalid domains array with 400");
+		reset_mock_transport(&t);
+		json_object_put(req);
+	}
+
+	LOCK_DOMAIN();
+	EXPECT_TRUE(get_trusted_domains() != NULL &&
+		    strcmp(get_trusted_domains()->domain, "keep.example.com") == 0,
+		    "sync_trusted_domain preserves existing list on validation error");
+	EXPECT_TRUE(get_trusted_wildcard_domains() != NULL &&
+		    strcmp(get_trusted_wildcard_domains()->domain, ".keepwild.example.com") == 0,
+		    "sync_trusted_wildcard_domains preserves existing list on validation error");
+	UNLOCK_DOMAIN();
+
+	const char *bad_mac_payloads[] = {
+		"{}",
+		"{\"macs\":\"aa:bb:cc:dd:ee:99\"}",
+		"{\"macs\":null}",
+		"{\"values\":42}"
+	};
+	for (size_t i = 0; i < sizeof(bad_mac_payloads) / sizeof(bad_mac_payloads[0]); i++) {
+		json_object *req = json_tokener_parse(bad_mac_payloads[i]);
+		init_mock_transport(&t, NULL);
+		handle_sync_trusted_mac_request(req, &t);
+		EXPECT_TRUE(strstr(g_resp_buf, "\"code\": 400") != NULL ||
+			    strstr(g_resp_buf, "\"code\":400") != NULL,
+			    "sync_trusted_mac rejects missing/non-array macs with 400");
+		reset_mock_transport(&t);
+
+		init_mock_transport(&t, NULL);
+		handle_sync_untrusted_mac_request(req, &t);
+		EXPECT_TRUE(strstr(g_resp_buf, "\"code\": 400") != NULL ||
+			    strstr(g_resp_buf, "\"code\":400") != NULL,
+			    "sync_untrusted_mac rejects missing/non-array macs with 400");
+		reset_mock_transport(&t);
+		json_object_put(req);
+	}
+
+	LOCK_CONFIG();
+	EXPECT_TRUE(cfg->trustedmaclist != NULL &&
+		    strcmp(cfg->trustedmaclist->mac, "aa:bb:cc:dd:ee:01") == 0,
+		    "sync_trusted_mac preserves existing MACs on validation error");
+	EXPECT_TRUE(cfg->mac_blacklist != NULL &&
+		    strcmp(cfg->mac_blacklist->mac, "aa:bb:cc:dd:ee:02") == 0,
+		    "sync_untrusted_mac preserves existing MACs on validation error");
+	UNLOCK_CONFIG();
+
+	/* Explicit empty arrays remain valid and clear the lists cleanly */
+	json_object *empty_doms = json_tokener_parse("{\"domains\":[]}");
+	init_mock_transport(&t, NULL);
+	handle_sync_trusted_domain_request(empty_doms, &t);
+	EXPECT_TRUE(strstr(g_resp_buf, "\"code\": 0") != NULL || strstr(g_resp_buf, "\"code\":0") != NULL,
+		    "explicit empty domains[] clears trusted_domains");
+	reset_mock_transport(&t);
+	init_mock_transport(&t, NULL);
+	handle_sync_trusted_wildcard_domains_request(empty_doms, &t);
+	reset_mock_transport(&t);
+	json_object_put(empty_doms);
+
+	json_object *empty_macs = json_tokener_parse("{\"macs\":[]}");
+	init_mock_transport(&t, NULL);
+	handle_sync_trusted_mac_request(empty_macs, &t);
+	EXPECT_TRUE(strstr(g_resp_buf, "\"code\": 0") != NULL || strstr(g_resp_buf, "\"code\":0") != NULL,
+		    "explicit empty macs[] clears trusted_macs");
+	reset_mock_transport(&t);
+	init_mock_transport(&t, NULL);
+	handle_sync_untrusted_mac_request(empty_macs, &t);
+	reset_mock_transport(&t);
+	json_object_put(empty_macs);
+
+	LOCK_CONFIG();
+	EXPECT_TRUE(cfg->trustedmaclist == NULL && cfg->mac_blacklist == NULL,
+		    "explicit empty macs[] cleared both MAC lists");
+	UNLOCK_CONFIG();
+}
+
+/* ============================================================================
+ * 7. P4-AW-2: Concurrent API + wdctlx CLI UCI Persistence Serialization Test
+ * ============================================================================ */
+
+static int
+noop_send_cb(api_transport_context_t *transport, const char *message, size_t length)
+{
+	(void)transport; (void)message; (void)length;
+	return 0;
+}
+
+static void *
+uci_api_race_worker(void *arg)
+{
+	int tid = *(int *)arg;
+	api_transport_context_t tr;
+	memset(&tr, 0, sizeof(tr));
+	tr.send_response = noop_send_cb;
+	tr.protocol_name = "race";
+
+	for (int i = 0; i < 12; i++) {
+		char json_buf[160];
+		snprintf(json_buf, sizeof(json_buf),
+			 "{\"macs\":[\"aa:bb:cc:10:%02x:%02x\",\"aa:bb:cc:20:%02x:%02x\"]}",
+			 tid, i, tid, i + 1);
+		json_object *req = json_tokener_parse(json_buf);
+		handle_sync_trusted_mac_request(req, &tr);
+		json_object_put(req);
+	}
+	return NULL;
+}
+
+static void *
+uci_cli_race_worker(void *arg)
+{
+	int tid = *(int *)arg;
+	for (int i = 0; i < 12; i++) {
+		char mac_arg[64];
+		snprintf(mac_arg, sizeof(mac_arg), "aa:bb:cc:30:%02x:%02x", tid, i);
+		add_trusted_maclist(mac_arg);
+		if (i % 4 == 3) {
+			del_trusted_maclist(mac_arg);
+		}
+	}
+	return NULL;
+}
+
+static void
+test_uci_persistence_concurrency(void)
+{
+	clear_trusted_mac_list();
+	pthread_mutex_lock(&g_mock_uci_state_lock);
+	g_mock_uci_trusted_macs_count = 0;
+	pthread_mutex_unlock(&g_mock_uci_state_lock);
+
+	__atomic_store_n(&g_uci_active_writers, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&g_uci_max_concurrent, 0, __ATOMIC_SEQ_CST);
+	g_uci_race_check_enabled = 1;
+
+	pthread_t threads[4];
+	int tids[4] = {1, 2, 3, 4};
+	pthread_create(&threads[0], NULL, uci_api_race_worker, &tids[0]);
+	pthread_create(&threads[1], NULL, uci_cli_race_worker, &tids[1]);
+	pthread_create(&threads[2], NULL, uci_api_race_worker, &tids[2]);
+	pthread_create(&threads[3], NULL, uci_cli_race_worker, &tids[3]);
+
+	for (int i = 0; i < 4; i++) {
+		pthread_join(threads[i], NULL);
+	}
+	g_uci_race_check_enabled = 0;
+
+	int max_conc = __atomic_load_n(&g_uci_max_concurrent, __ATOMIC_SEQ_CST);
+	EXPECT_EQ_INT(max_conc, 1, "UCI persistence strictly serialized across concurrent API + CLI threads");
+
+	/* Final persisted UCI trusted_macs list must match in-memory config->trustedmaclist 1:1 */
+	LOCK_CONFIG();
+	s_config *cfg = config_get_config();
+	size_t mem_count = 0;
+	for (t_trusted_mac *m = cfg->trustedmaclist; m; m = m->next) {
+		if (m->mac && m->mac[0]) {
+			EXPECT_TRUE(mem_count < g_mock_uci_trusted_macs_count &&
+				    strcmp(m->mac, g_mock_uci_trusted_macs[mem_count]) == 0,
+				    "persisted UCI trusted_macs entry matches final in-memory state");
+			mem_count++;
+		}
+	}
+	EXPECT_EQ_INT(mem_count, g_mock_uci_trusted_macs_count,
+		      "persisted UCI trusted_macs count matches final in-memory list length");
+	UNLOCK_CONFIG();
+
+	clear_trusted_mac_list();
+}
+
+/* ============================================================================
+ * 8. P4-AW-3: Interval auto-merge & Single-Batch Bypass Refresh Contract
+ * ============================================================================ */
+
+extern const char *nft_wifidogx_init_script[];
+
+static void
+test_nft_interval_automerge_and_single_batch(void)
+{
+	/* Verify compiled-in bypass interval sets declare auto-merge; */
+	int found_v4 = 0, found_v6 = 0;
+	for (size_t i = 0; i < 40 && nft_wifidogx_init_script[i] != NULL; i++) {
+		const char *rule = nft_wifidogx_init_script[i];
+		if (strstr(rule, "add set inet wifidogx") && strstr(rule, "flags interval")) {
+			EXPECT_TRUE(strstr(rule, "auto-merge;") != NULL,
+				    "interval set in nft_wifidogx_init_script declares auto-merge;");
+			if (strstr(rule, "set_wifidogx_bypass_clients "))
+				found_v4 = 1;
+			if (strstr(rule, "set_wifidogx_bypass_clients_v6 "))
+				found_v6 = 1;
+		}
+	}
+	EXPECT_TRUE(found_v4 && found_v6, "both v4 and v6 bypass interval sets audited");
+
+	/* Verify nft_fw_refresh_bypass_clients emits ext-iface IP + overlapping CIDRs in 1 batch */
+	s_config *cfg = config_get_config();
+	free(cfg->external_interface);
+	cfg->external_interface = safe_strdup("lo");
+
+	snprintf(g_nft_capture_path, sizeof(g_nft_capture_path),
+		 "/tmp/aw_contract_nft_%d.log", (int)getpid());
+	unlink(g_nft_capture_path);
+
+	const char *overlapping_entries[] = {
+		"10.0.0.0/8",
+		"10.1.0.0/16",
+		"192.168.0.0/16",
+		"192.168.1.25",
+		"2001:db8::/32",
+		"2001:db8:1::/48"
+	};
+	nft_fw_refresh_bypass_clients(overlapping_entries,
+				      sizeof(overlapping_entries) / sizeof(overlapping_entries[0]));
+
+	FILE *fp = __real_fopen(g_nft_capture_path, "r");
+	EXPECT_TRUE(fp != NULL, "nft_fw_refresh_bypass_clients invoked nft");
+	if (fp) {
+		char buf[4096];
+		size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+		buf[n] = '\0';
+		fclose(fp);
+
+		size_t batches = 0;
+		const char *p = buf;
+		while ((p = strstr(p, "---NFT_BATCH_END---")) != NULL) {
+			batches++;
+			p += strlen("---NFT_BATCH_END---");
+		}
+		EXPECT_EQ_INT(batches, 1, "bypass refresh executes in a single atomic nft batch");
+		EXPECT_TRUE(strstr(buf, "flush set inet wifidogx set_wifidogx_bypass_clients\n") != NULL,
+			    "batch flushes v4 bypass set");
+		EXPECT_TRUE(strstr(buf, "flush set inet wifidogx set_wifidogx_bypass_clients_v6\n") != NULL,
+			    "batch flushes v6 bypass set");
+		EXPECT_TRUE(strstr(buf, "{ 127.0.0.1 }") != NULL,
+			    "external-interface IP emitted inside the same atomic batch");
+		EXPECT_TRUE(strstr(buf, "{ 10.0.0.0/8 }") != NULL &&
+			    strstr(buf, "{ 10.1.0.0/16 }") != NULL &&
+			    strstr(buf, "{ 2001:db8::/32 }") != NULL &&
+			    strstr(buf, "{ 2001:db8:1::/48 }") != NULL,
+			    "overlapping v4 and v6 CIDR intervals emitted in batch");
+	}
+	unlink(g_nft_capture_path);
+	g_nft_capture_path[0] = '\0';
+	free(cfg->external_interface);
+	cfg->external_interface = NULL;
+}
+
 int
 main(void)
 {
@@ -899,8 +1267,15 @@ main(void)
 	test_counters_v2_and_authcode_contracts();
 	test_portal_ticket_and_security_gates();
 	test_captive_domain_wire_key();
+	test_sync_handlers_strict_validation();
+	test_uci_persistence_concurrency();
+	test_nft_interval_automerge_and_single_batch();
 
 	clear_all_clients();
+	clear_trusted_domains();
+	clear_trusted_wildcard_domains();
+	clear_trusted_mac_list();
+	clear_untrusted_mac_list();
 	s_config *cfg = config_get_config();
 	if (cfg) {
 		free_gateway_settings_list(cfg->gateway_settings);

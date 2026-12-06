@@ -135,7 +135,14 @@ def lint_nft_rules(repo: pathlib.Path, errors: list[str]) -> None:
     for rule in init_rules + antinat_rules:
         m_set = re.match(r"^add\s+set\s+inet\s+wifidogx\s+([A-Za-z0-9_]+)\b", rule)
         if m_set:
-            declared_sets.add(m_set.group(1))
+            set_name = m_set.group(1)
+            declared_sets.add(set_name)
+            if re.search(r"\bflags\s+[^\n;]*\binterval\b", rule) and not re.search(
+                r"\bauto-merge\s*;", rule
+            ):
+                errors.append(
+                    f"src/fw_nft.c: interval set '{set_name}' must declare 'auto-merge;': {rule}"
+                )
             continue
         m_chain = re.match(r"^add\s+chain\s+inet\s+wifidogx\s+([A-Za-z0-9_]+)\b", rule)
         if m_chain:
@@ -159,6 +166,35 @@ def lint_nft_rules(repo: pathlib.Path, errors: list[str]) -> None:
     missing_sets = sorted(REQUIRED_NFT_SETS - declared_sets)
     if missing_sets:
         errors.append(f"src/fw_nft.c: missing required nft sets: {', '.join(missing_sets)}")
+
+    # Also catch any raw 'add set ... flags interval' literal anywhere in src/fw_nft.c missing auto-merge
+    for m_any_set in re.finditer(r'"(add\s+set\s+[^"]+)"', text):
+        lit = m_any_set.group(1)
+        if re.search(r"\bflags\s+[^\n;]*\binterval\b", lit) and not re.search(
+            r"\bauto-merge\s*;", lit
+        ):
+            errors.append(f"src/fw_nft.c: interval set literal missing 'auto-merge;': {lit}")
+
+    # Enforce atomic single-batch evbuffer updates for bypass interval sets and refresh helpers
+    for m_do in re.finditer(r"nftables_do_command\s*\(([^;]+)\);", text, re.S):
+        if "set_wifidogx_bypass_clients" in m_do.group(1):
+            errors.append(
+                "src/fw_nft.c: set_wifidogx_bypass_clients must be updated via atomic nftables_exec_evbuffer batch, not nftables_do_command"
+            )
+
+    for m_ref in re.finditer(
+        r"void\s+(nft_fw_refresh_[A-Za-z0-9_]+)\s*\([^)]*\)\s*\{(.*?)\n\}", text, re.S
+    ):
+        fn_name, fn_body = m_ref.groups()
+        if "nftables_do_command(" in fn_body:
+            errors.append(
+                f"src/fw_nft.c: {fn_name}() must not call non-batched nftables_do_command()"
+            )
+        exec_calls = len(re.findall(r"\bnftables_exec_evbuffer\s*\(", fn_body))
+        if exec_calls != 1:
+            errors.append(
+                f"src/fw_nft.c: {fn_name}() must execute exactly 1 atomic nftables_exec_evbuffer() batch (found {exec_calls})"
+            )
 
     # Verify bypass/mark/trust accept rules precede jump to *_unknown in dstnat & forward chains
     for chain_name, unknown_jump in (

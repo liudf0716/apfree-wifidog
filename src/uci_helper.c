@@ -1,10 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "common.h"
+#include "conf.h"
 #include "debug.h"
+#include "safe.h"
 #include "uci_helper.h"
 
 #define UCI_PATH_MAX 256
+
+static pthread_once_t s_uci_mutex_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t s_uci_mutex;
+
+static void init_uci_mutex(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&s_uci_mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+void uci_persistence_lock(void)
+{
+    pthread_once(&s_uci_mutex_once, init_uci_mutex);
+    pthread_mutex_lock(&s_uci_mutex);
+}
+
+void uci_persistence_unlock(void)
+{
+    pthread_once(&s_uci_mutex_once, init_uci_mutex);
+    pthread_mutex_unlock(&s_uci_mutex);
+}
 
 static int build_uci_path3(char *buf, size_t len, const char *package_name, const char *section_name, const char *option_name)
 {
@@ -162,9 +188,11 @@ int uci_set_config_path_staged(const char *config_path, const char *value)
         return -1;
     }
 
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package_name, &ctx, &pkg) != 0) {
+        uci_persistence_unlock();
         return -1;
     }
 
@@ -176,6 +204,7 @@ int uci_set_config_path_staged(const char *config_path, const char *value)
     }
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return ret;
 }
 
@@ -246,15 +275,18 @@ int uci_delete_section_with_ctx(struct uci_context *ctx, const char *package_nam
 
 int uci_commit_package_by_name(const char *package_name)
 {
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package_name, &ctx, &pkg) != 0) {
+        uci_persistence_unlock();
         return -1;
     }
 
     int rc = (uci_commit(ctx, &pkg, false) == UCI_OK) ? 0 : -1;
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return rc;
 }
 
@@ -264,21 +296,25 @@ int uci_del_value(const char *package, const char *section, const char *option)
         return -1;
     }
 
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package, &ctx, &pkg) != 0) {
+        uci_persistence_unlock();
         return -1;
     }
 
     char path[UCI_PATH_MAX];
     if (build_uci_path3(path, sizeof(path), package, section, option) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
     struct uci_ptr ptr;
     if (lookup_uci_ptr(ctx, &ptr, path) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
@@ -290,6 +326,7 @@ int uci_del_value(const char *package, const char *section, const char *option)
     }
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return ret;
 }
 
@@ -299,16 +336,19 @@ int uci_del_list_option(const char *package, const char *section, const char *op
         return -1;
     }
 
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package, &ctx, &pkg) != 0) {
         debug(LOG_ERR, "Failed to open UCI package: %s", package);
+        uci_persistence_unlock();
         return -1;
     }
 
     char path[UCI_PATH_MAX];
     if (build_uci_path3(path, sizeof(path), package, section, option) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
@@ -316,6 +356,7 @@ int uci_del_list_option(const char *package, const char *section, const char *op
     if (lookup_uci_ptr(ctx, &ptr, path) != 0) {
         debug(LOG_DEBUG, "UCI option %s doesn't exist, consider it deleted", path);
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return 0;
     }
 
@@ -355,6 +396,7 @@ int uci_del_list_option(const char *package, const char *section, const char *op
     }
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return ret;
 }
 
@@ -364,21 +406,25 @@ int uci_add_list_value(const char *package, const char *section, const char *opt
         return -1;
     }
 
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package, &ctx, &pkg) != 0) {
+        uci_persistence_unlock();
         return -1;
     }
 
     char path[UCI_PATH_MAX];
     if (build_uci_path3(path, sizeof(path), package, section, option) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
     struct uci_ptr ptr;
     if (lookup_uci_ptr(ctx, &ptr, path) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
@@ -392,6 +438,7 @@ int uci_add_list_value(const char *package, const char *section, const char *opt
     }
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return ret;
 }
 
@@ -401,9 +448,11 @@ int uci_set_value(const char *package, const char *section, const char *option, 
         return -1;
     }
 
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package, &ctx, &pkg) != 0) {
+        uci_persistence_unlock();
         return -1;
     }
 
@@ -415,6 +464,7 @@ int uci_set_value(const char *package, const char *section, const char *option, 
     }
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return ret;
 }
 
@@ -424,21 +474,25 @@ int uci_get_value(const char *package, const char *section, const char *option, 
         return -1;
     }
 
+    uci_persistence_lock();
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package(package, &ctx, &pkg) != 0) {
+        uci_persistence_unlock();
         return -1;
     }
 
     char path[UCI_PATH_MAX];
     if (build_uci_path3(path, sizeof(path), package, section, option) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
     struct uci_ptr ptr;
     if (lookup_uci_ptr(ctx, &ptr, path) != 0) {
         uci_close_package(ctx, pkg);
+        uci_persistence_unlock();
         return -1;
     }
 
@@ -451,5 +505,7 @@ int uci_get_value(const char *package, const char *section, const char *option, 
     }
 
     uci_close_package(ctx, pkg);
+    uci_persistence_unlock();
     return ret;
 }
+

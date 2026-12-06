@@ -512,7 +512,10 @@ wdctl_clear_trusted_iplist(struct bufferevent *fd)
 void 
 add_trusted_domains(const char *arg)
 {
+    uci_persistence_lock();
     parse_user_trusted_domain_string(arg);
+    uci_persist_trusted_domains();
+    uci_persistence_unlock();
     parse_user_trusted_domain_list();
 }
 
@@ -526,7 +529,10 @@ wdctl_add_trusted_domains(struct bufferevent *fd, const char *arg)
 void 
 del_trusted_domains(const char *arg)
 {
+    uci_persistence_lock();
     parse_del_trusted_domain_string(arg);
+    uci_persist_trusted_domains();
+    uci_persistence_unlock();
     fw_refresh_user_domains_trusted();
 }
 
@@ -547,7 +553,10 @@ wdctl_reparse_trusted_domains(struct bufferevent *fd)
 static void
 wdctl_clear_trusted_domains(struct bufferevent *fd)
 {
+    uci_persistence_lock();
     clear_trusted_domains();
+    uci_persist_trusted_domains();
+    uci_persistence_unlock();
     fw_refresh_user_domains_trusted();
     bufferevent_write(fd, "Yes", 3);
 }
@@ -588,7 +597,10 @@ wdctl_add_domain_ip(struct bufferevent *fd, const char *args)
 void 
 del_trusted_maclist(const char *args)
 {
-    parse_del_trusted_mac_list(args);    
+    uci_persistence_lock();
+    parse_del_trusted_mac_list(args);
+    uci_persist_trusted_maclist();
+    uci_persistence_unlock();
     fw_clear_trusted_maclist();
     fw_set_trusted_maclist();   
 }
@@ -605,7 +617,10 @@ wdctl_del_trusted_maclist(struct bufferevent *fd, const char *args)
 void 
 add_trusted_maclist(const char *args)
 {
-    parse_trusted_mac_list(args);   
+    uci_persistence_lock();
+    parse_trusted_mac_list(args);
+    uci_persist_trusted_maclist();
+    uci_persistence_unlock();
     fw_clear_trusted_maclist();
     fw_set_trusted_maclist();   
 }
@@ -638,7 +653,10 @@ wdctl_show_trusted_maclist(struct bufferevent *fd)
 void
 clear_trusted_maclist(void)
 {
-    clear_trusted_mac_list();   
+    uci_persistence_lock();
+    clear_trusted_mac_list();
+    uci_persist_trusted_maclist();
+    uci_persistence_unlock();
     fw_clear_trusted_maclist();
 }
 
@@ -652,7 +670,10 @@ wdctl_clear_trusted_maclist(struct bufferevent *fd)
 void
 del_untrusted_maclist(const char *args)
 {
-    parse_del_untrusted_mac_list(args);      
+    uci_persistence_lock();
+    parse_del_untrusted_mac_list(args);
+    uci_persist_untrusted_maclist();
+    uci_persistence_unlock();
     fw_clear_untrusted_maclist();   
     fw_set_untrusted_maclist();
 }
@@ -668,7 +689,10 @@ wdctl_del_untrusted_maclist(struct bufferevent *fd, const char *args)
 void
 add_untrusted_maclist(const char *args)
 {
-    parse_untrusted_mac_list(args);        
+    uci_persistence_lock();
+    parse_untrusted_mac_list(args);
+    uci_persist_untrusted_maclist();
+    uci_persistence_unlock();
     fw_clear_untrusted_maclist();   
     fw_set_untrusted_maclist();
 }
@@ -696,7 +720,10 @@ wdctl_show_untrusted_maclist(struct bufferevent *fd)
 void 
 clear_untrusted_maclist(void)
 {
-    clear_untrusted_mac_list();  
+    uci_persistence_lock();
+    clear_untrusted_mac_list();
+    uci_persist_untrusted_maclist();
+    uci_persistence_unlock();
     fw_clear_untrusted_maclist(); 
 }
 
