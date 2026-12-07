@@ -21,8 +21,67 @@
 #include "client_library/shell_executor.h"
 #endif
 #include "portal_ticket.h"
-#include "util.h"
-#include "wd_util.h"
+
+static void auth_send_error(api_transport_context_t *transport, json_object *j_response,
+                            int code, const char *msg)
+{
+    api_response_set_error(j_response, code, msg);
+    send_json_response(transport, j_response);
+    json_object_put(j_response);
+}
+
+static void add_client_counters_json(json_object *j_dst, const char *key, const t_counters *c)
+{
+    json_object *jc = json_object_new_object();
+    json_object_object_add(jc, "incoming_bytes", json_object_new_int64(c->incoming_bytes));
+    json_object_object_add(jc, "incoming_packets", json_object_new_int64(c->incoming_packets));
+    json_object_object_add(jc, "outgoing_bytes", json_object_new_int64(c->outgoing_bytes));
+    json_object_object_add(jc, "outgoing_packets", json_object_new_int64(c->outgoing_packets));
+    json_object_object_add(jc, "incoming_rate", json_object_new_int(c->incoming_rate));
+    json_object_object_add(jc, "outgoing_rate", json_object_new_int(c->outgoing_rate));
+    json_object_object_add(jc, "last_updated", json_object_new_int64(c->last_updated));
+    json_object_object_add(j_dst, key, jc);
+}
+
+static void populate_client_json(json_object *j_dst, const t_client *client)
+{
+    json_object_object_add(j_dst, "id", json_object_new_int64(client->id));
+    if (client->ip) json_object_object_add(j_dst, "ip", json_object_new_string(client->ip));
+    if (client->ip6) json_object_object_add(j_dst, "ip6", json_object_new_string(client->ip6));
+    if (client->mac) json_object_object_add(j_dst, "mac", json_object_new_string(client->mac));
+    if (client->token) json_object_object_add(j_dst, "token", json_object_new_string(client->token));
+    json_object_object_add(j_dst, "fw_connection_state", json_object_new_int(client->fw_connection_state));
+    if (client->name) json_object_object_add(j_dst, "name", json_object_new_string(client->name));
+    json_object_object_add(j_dst, "is_online", json_object_new_int(client->is_online));
+    json_object_object_add(j_dst, "wired", json_object_new_int(client->wired));
+    json_object_object_add(j_dst, "first_login", json_object_new_int64(client->first_login));
+    add_client_counters_json(j_dst, "counters", &client->counters);
+    add_client_counters_json(j_dst, "counters6", &client->counters6);
+}
+
+static json_object *build_counters_desc_json(const char *ip_ver, const char *field_name)
+{
+    static const struct {
+        const char *key;
+        const char *fmt;
+    } items[] = {
+        { "incoming_bytes", "%s incoming bytes (int64)" },
+        { "incoming_packets", "%s incoming packets (int64)" },
+        { "outgoing_bytes", "%s outgoing bytes (int64)" },
+        { "outgoing_packets", "%s outgoing packets (int64)" },
+        { "incoming_rate", "%s incoming rate (int, bytes/sec)" },
+        { "outgoing_rate", "%s outgoing rate (int, bytes/sec)" },
+    };
+    json_object *jd = json_object_new_object();
+    char buf[128];
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        snprintf(buf, sizeof(buf), items[i].fmt, ip_ver);
+        json_object_object_add(jd, items[i].key, json_object_new_string(buf));
+    }
+    snprintf(buf, sizeof(buf), "Epoch timestamp when %s were last updated (int64)", field_name);
+    json_object_object_add(jd, "last_updated", json_object_new_string(buf));
+    return jd;
+}
 
 void handle_gateway_state_heartbeat_request(json_object *j_heartbeat, api_transport_context_t *transport)
 {
@@ -77,18 +136,14 @@ void handle_tmp_pass_request(json_object *j_tmp_pass, api_transport_context_t *t
     json_object *j_data = api_response_get_data(j_response);
     if (is_portal_auth_disabled()) {
         debug(LOG_WARNING, "Portal authentication is disabled, ignoring tmp_pass request from server");
-        api_response_set_error(j_response, 1003, "Portal authentication is disabled");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1003, "Portal authentication is disabled");
         return;
     }
 
     json_object *client_mac = json_object_object_get(j_tmp_pass, "client_mac");
     if (!client_mac) {
         debug(LOG_ERR, "Temporary pass: Missing client MAC address");
-        api_response_set_error(j_response, 1000, "Missing client_mac");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "Missing client_mac");
         return;
     }
     const char *client_mac_str = json_object_get_string(client_mac);
@@ -96,9 +151,7 @@ void handle_tmp_pass_request(json_object *j_tmp_pass, api_transport_context_t *t
     /* Reject invalid MAC before shell-backed nft temporary rules. */
     if (!client_mac_str || !is_valid_mac(client_mac_str)) {
         debug(LOG_ERR, "Temporary pass: Invalid client MAC address");
-        api_response_set_error(j_response, 1002, "Invalid client_mac");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1002, "Invalid client_mac");
         return;
     }
 
@@ -119,6 +172,16 @@ void handle_tmp_pass_request(json_object *j_tmp_pass, api_transport_context_t *t
     json_object_put(j_response);
 }
 
+static void shell_send_error(api_transport_context_t *transport, json_object *j_response,
+                             json_object *j_data, int code, const char *msg)
+{
+    if (j_data) {
+        json_object_object_add(j_data, "output", json_object_new_string(""));
+        json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
+    }
+    auth_send_error(transport, j_response, code, msg);
+}
+
 void handle_shell_request(json_object *j_req, api_transport_context_t *transport)
 {
     json_object *j_response = api_response_new("shell_response");
@@ -126,13 +189,7 @@ void handle_shell_request(json_object *j_req, api_transport_context_t *transport
 #ifndef ENABLE_REMOTE_SHELL
     (void)j_req;
     debug(LOG_WARNING, "Remote shell API is disabled at compile time");
-    api_response_set_error(j_response, 1003, "Remote shell is disabled");
-    if (j_data) {
-        json_object_object_add(j_data, "output", json_object_new_string(""));
-        json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
-    }
-    send_json_response(transport, j_response);
-    json_object_put(j_response);
+    shell_send_error(transport, j_response, j_data, 1003, "Remote shell is disabled");
     return;
 #else
     json_object *jo_command = NULL;
@@ -144,50 +201,26 @@ void handle_shell_request(json_object *j_req, api_transport_context_t *transport
 
     if (!cfg || !cfg->enable_remote_shell) {
         debug(LOG_WARNING, "Remote shell request rejected (EnableRemoteShell is off)");
-        api_response_set_error(j_response, 1003, "Remote shell is disabled");
-        if (j_data) {
-            json_object_object_add(j_data, "output", json_object_new_string(""));
-            json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
-        }
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        shell_send_error(transport, j_response, j_data, 1003, "Remote shell is disabled");
         return;
     }
 
     if (!j_req || !transport) {
         if (j_response) {
-            api_response_set_error(j_response, 1000, "Invalid request");
-            if (j_data) {
-                json_object_object_add(j_data, "output", json_object_new_string(""));
-                json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
-            }
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            shell_send_error(transport, j_response, j_data, 1000, "Invalid request");
         }
         return;
     }
 
     jo_command = json_object_object_get(j_req, "command");
     if (!jo_command || !json_object_is_type(jo_command, json_type_string)) {
-        api_response_set_error(j_response, 1000, "Missing command");
-        if (j_data) {
-            json_object_object_add(j_data, "output", json_object_new_string(""));
-            json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
-        }
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        shell_send_error(transport, j_response, j_data, 1000, "Missing command");
         return;
     }
 
     command = json_object_get_string(jo_command);
     if (!command || strlen(command) == 0) {
-        api_response_set_error(j_response, 1000, "Empty command");
-        if (j_data) {
-            json_object_object_add(j_data, "output", json_object_new_string(""));
-            json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
-        }
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        shell_send_error(transport, j_response, j_data, 1000, "Empty command");
         return;
     }
 
@@ -200,13 +233,7 @@ void handle_shell_request(json_object *j_req, api_transport_context_t *transport
     }
 
     if (strlen(command) > (size_t)shell_executor_get_max_command_length()) {
-        api_response_set_error(j_response, 1002, "Command too long");
-        if (j_data) {
-            json_object_object_add(j_data, "output", json_object_new_string(""));
-            json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
-        }
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        shell_send_error(transport, j_response, j_data, 1002, "Command too long");
         return;
     }
 
@@ -215,16 +242,12 @@ void handle_shell_request(json_object *j_req, api_transport_context_t *transport
 
     if (exec_ret != 0) {
         api_response_set_error(j_response, exec_ret, "Execution failed");
-        if (j_data) {
-            json_object_object_add(j_data, "output", json_object_new_string(result.output));
-            json_object_object_add(j_data, "exit_code", json_object_new_int(result.exit_code));
-        }
     } else {
         api_response_set_success(j_response, "OK");
-        if (j_data) {
-            json_object_object_add(j_data, "output", json_object_new_string(result.output));
-            json_object_object_add(j_data, "exit_code", json_object_new_int(result.exit_code));
-        }
+    }
+    if (j_data) {
+        json_object_object_add(j_data, "output", json_object_new_string(result.output));
+        json_object_object_add(j_data, "exit_code", json_object_new_int(result.exit_code));
     }
 
     send_json_response(transport, j_response);
@@ -241,18 +264,14 @@ void handle_get_client_info_request(json_object *j_req, api_transport_context_t 
 
     if (!json_object_object_get_ex(j_req, "mac", &j_mac)) {
         debug(LOG_ERR, "Missing 'mac' field in get_client_info request");
-        api_response_set_error(j_response, 1000, "Missing 'mac' field in request");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "Missing 'mac' field in request");
         return;
     }
 
     const char *mac_str = json_object_get_string(j_mac);
     if (!mac_str || strlen(mac_str) == 0) {
         debug(LOG_ERR, "Invalid MAC address in get_client_info request");
-        api_response_set_error(j_response, 1002, "Invalid MAC address");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1002, "Invalid MAC address");
         return;
     }
 
@@ -267,42 +286,11 @@ void handle_get_client_info_request(json_object *j_req, api_transport_context_t 
     if (!client) {
         UNLOCK_CLIENT_LIST();
         debug(LOG_INFO, "Client with MAC %s not found", mac_str);
-        api_response_set_error(j_response, 2000, "Client not found");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 2000, "Client not found");
         return;
     }
 
-    json_object_object_add(j_data, "id", json_object_new_int64(client->id));
-    if (client->ip) json_object_object_add(j_data, "ip", json_object_new_string(client->ip));
-    if (client->ip6) json_object_object_add(j_data, "ip6", json_object_new_string(client->ip6));
-    if (client->mac) json_object_object_add(j_data, "mac", json_object_new_string(client->mac));
-    if (client->token) json_object_object_add(j_data, "token", json_object_new_string(client->token));
-    json_object_object_add(j_data, "fw_connection_state", json_object_new_int(client->fw_connection_state));
-    if (client->name) json_object_object_add(j_data, "name", json_object_new_string(client->name));
-    json_object_object_add(j_data, "is_online", json_object_new_int(client->is_online));
-    json_object_object_add(j_data, "wired", json_object_new_int(client->wired));
-    json_object_object_add(j_data, "first_login", json_object_new_int64(client->first_login));
-
-    json_object *j_counters = json_object_new_object();
-    json_object_object_add(j_counters, "incoming_bytes", json_object_new_int64(client->counters.incoming_bytes));
-    json_object_object_add(j_counters, "incoming_packets", json_object_new_int64(client->counters.incoming_packets));
-    json_object_object_add(j_counters, "outgoing_bytes", json_object_new_int64(client->counters.outgoing_bytes));
-    json_object_object_add(j_counters, "outgoing_packets", json_object_new_int64(client->counters.outgoing_packets));
-    json_object_object_add(j_counters, "incoming_rate", json_object_new_int(client->counters.incoming_rate));
-    json_object_object_add(j_counters, "outgoing_rate", json_object_new_int(client->counters.outgoing_rate));
-    json_object_object_add(j_counters, "last_updated", json_object_new_int64(client->counters.last_updated));
-    json_object_object_add(j_data, "counters", j_counters);
-
-    json_object *j_counters6 = json_object_new_object();
-    json_object_object_add(j_counters6, "incoming_bytes", json_object_new_int64(client->counters6.incoming_bytes));
-    json_object_object_add(j_counters6, "incoming_packets", json_object_new_int64(client->counters6.incoming_packets));
-    json_object_object_add(j_counters6, "outgoing_bytes", json_object_new_int64(client->counters6.outgoing_bytes));
-    json_object_object_add(j_counters6, "outgoing_packets", json_object_new_int64(client->counters6.outgoing_packets));
-    json_object_object_add(j_counters6, "incoming_rate", json_object_new_int(client->counters6.incoming_rate));
-    json_object_object_add(j_counters6, "outgoing_rate", json_object_new_int(client->counters6.outgoing_rate));
-    json_object_object_add(j_counters6, "last_updated", json_object_new_int64(client->counters6.last_updated));
-    json_object_object_add(j_data, "counters6", j_counters6);
+    populate_client_json(j_data, client);
 
     UNLOCK_CLIENT_LIST();
 
@@ -319,26 +307,8 @@ void handle_get_client_info_request(json_object *j_req, api_transport_context_t 
     json_object_object_add(j_fd, "is_online", json_object_new_string("Is client currently online (boolean as int: 0/1)"));
     json_object_object_add(j_fd, "wired", json_object_new_string("Is client wired (boolean as int: 0/1)"));
     json_object_object_add(j_fd, "first_login", json_object_new_string("Epoch timestamp of first login (int64)"));
-
-    json_object *j_cnt_desc = json_object_new_object();
-    json_object_object_add(j_cnt_desc, "incoming_bytes", json_object_new_string("IPv4 incoming bytes (int64)"));
-    json_object_object_add(j_cnt_desc, "incoming_packets", json_object_new_string("IPv4 incoming packets (int64)"));
-    json_object_object_add(j_cnt_desc, "outgoing_bytes", json_object_new_string("IPv4 outgoing bytes (int64)"));
-    json_object_object_add(j_cnt_desc, "outgoing_packets", json_object_new_string("IPv4 outgoing packets (int64)"));
-    json_object_object_add(j_cnt_desc, "incoming_rate", json_object_new_string("IPv4 incoming rate (int, bytes/sec)"));
-    json_object_object_add(j_cnt_desc, "outgoing_rate", json_object_new_string("IPv4 outgoing rate (int, bytes/sec)"));
-    json_object_object_add(j_cnt_desc, "last_updated", json_object_new_string("Epoch timestamp when counters were last updated (int64)"));
-    json_object_object_add(j_fd, "counters", j_cnt_desc);
-
-    json_object *j_cnt6_desc = json_object_new_object();
-    json_object_object_add(j_cnt6_desc, "incoming_bytes", json_object_new_string("IPv6 incoming bytes (int64)"));
-    json_object_object_add(j_cnt6_desc, "incoming_packets", json_object_new_string("IPv6 incoming packets (int64)"));
-    json_object_object_add(j_cnt6_desc, "outgoing_bytes", json_object_new_string("IPv6 outgoing bytes (int64)"));
-    json_object_object_add(j_cnt6_desc, "outgoing_packets", json_object_new_string("IPv6 outgoing packets (int64)"));
-    json_object_object_add(j_cnt6_desc, "incoming_rate", json_object_new_string("IPv6 incoming rate (int, bytes/sec)"));
-    json_object_object_add(j_cnt6_desc, "outgoing_rate", json_object_new_string("IPv6 outgoing rate (int, bytes/sec)"));
-    json_object_object_add(j_cnt6_desc, "last_updated", json_object_new_string("Epoch timestamp when counters6 were last updated (int64)"));
-    json_object_object_add(j_fd, "counters6", j_cnt6_desc);
+    json_object_object_add(j_fd, "counters", build_counters_desc_json("IPv4", "counters"));
+    json_object_object_add(j_fd, "counters6", build_counters_desc_json("IPv6", "counters6"));
     json_object_object_add(j_response, "field_descriptions", j_fd);
 
     send_json_response(transport, j_response);
@@ -352,9 +322,7 @@ void handle_kickoff_request(json_object *j_auth, api_transport_context_t *transp
 
     if (is_portal_auth_disabled()) {
         debug(LOG_WARNING, "Portal authentication is disabled, ignoring kickoff request from server");
-        api_response_set_error(j_response, 1003, "Portal authentication is currently disabled on this gateway");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1003, "Portal authentication is currently disabled on this gateway");
         return;
     }
 
@@ -365,9 +333,7 @@ void handle_kickoff_request(json_object *j_auth, api_transport_context_t *transp
 
     if (!client_ip || !client_mac || !device_id || !gw_id) {
         debug(LOG_ERR, "Kickoff: Missing required fields in request");
-        api_response_set_error(j_response, 1000, "Missing required fields in request");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "Missing required fields in request");
         return;
     }
 
@@ -379,9 +345,7 @@ void handle_kickoff_request(json_object *j_auth, api_transport_context_t *transp
     const char *local_device_id = get_device_id();
     if (!local_device_id || strcmp(local_device_id, device_id_str) != 0) {
         debug(LOG_ERR, "Kickoff: Device ID mismatch - expected %s", device_id_str);
-        api_response_set_error(j_response, 1002, "Device ID mismatch");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1002, "Device ID mismatch");
         return;
     }
 
@@ -390,18 +354,14 @@ void handle_kickoff_request(json_object *j_auth, api_transport_context_t *transp
     if (!client) {
         UNLOCK_CLIENT_LIST();
         debug(LOG_ERR, "Kickoff: Client %s (%s) not found", client_mac_str, client_ip_str);
-        api_response_set_error(j_response, 2000, "Client not found");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 2000, "Client not found");
         return;
     }
 
     if (!client->gw_setting || strcmp(client->gw_setting->gw_id, gw_id_str) != 0) {
         UNLOCK_CLIENT_LIST();
         debug(LOG_ERR, "Kickoff: Gateway mismatch for client %s - expected %s", client_mac_str, gw_id_str);
-        api_response_set_error(j_response, 1002, "Gateway ID mismatch");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1002, "Gateway ID mismatch");
         return;
     }
 
@@ -436,39 +396,7 @@ void handle_get_clients_request(json_object *j_req, api_transport_context_t *tra
     t_client *client = client_get_first_client();
     while (client) {
         json_object *j_client = json_object_new_object();
-
-        json_object_object_add(j_client, "id", json_object_new_int64(client->id));
-        if (client->ip) json_object_object_add(j_client, "ip", json_object_new_string(client->ip));
-        if (client->ip6) json_object_object_add(j_client, "ip6", json_object_new_string(client->ip6));
-        if (client->mac) json_object_object_add(j_client, "mac", json_object_new_string(client->mac));
-        if (client->token) json_object_object_add(j_client, "token", json_object_new_string(client->token));
-
-        json_object_object_add(j_client, "fw_connection_state", json_object_new_int(client->fw_connection_state));
-        if (client->name) json_object_object_add(j_client, "name", json_object_new_string(client->name));
-        json_object_object_add(j_client, "is_online", json_object_new_int(client->is_online));
-        json_object_object_add(j_client, "wired", json_object_new_int(client->wired));
-        json_object_object_add(j_client, "first_login", json_object_new_int64(client->first_login));
-
-        json_object *j_counters = json_object_new_object();
-        json_object_object_add(j_counters, "incoming_bytes", json_object_new_int64(client->counters.incoming_bytes));
-        json_object_object_add(j_counters, "incoming_packets", json_object_new_int64(client->counters.incoming_packets));
-        json_object_object_add(j_counters, "outgoing_bytes", json_object_new_int64(client->counters.outgoing_bytes));
-        json_object_object_add(j_counters, "outgoing_packets", json_object_new_int64(client->counters.outgoing_packets));
-        json_object_object_add(j_counters, "incoming_rate", json_object_new_int(client->counters.incoming_rate));
-        json_object_object_add(j_counters, "outgoing_rate", json_object_new_int(client->counters.outgoing_rate));
-        json_object_object_add(j_counters, "last_updated", json_object_new_int64(client->counters.last_updated));
-        json_object_object_add(j_client, "counters", j_counters);
-
-        json_object *j_counters6 = json_object_new_object();
-        json_object_object_add(j_counters6, "incoming_bytes", json_object_new_int64(client->counters6.incoming_bytes));
-        json_object_object_add(j_counters6, "incoming_packets", json_object_new_int64(client->counters6.incoming_packets));
-        json_object_object_add(j_counters6, "outgoing_bytes", json_object_new_int64(client->counters6.outgoing_bytes));
-        json_object_object_add(j_counters6, "outgoing_packets", json_object_new_int64(client->counters6.outgoing_packets));
-        json_object_object_add(j_counters6, "incoming_rate", json_object_new_int(client->counters6.incoming_rate));
-        json_object_object_add(j_counters6, "outgoing_rate", json_object_new_int(client->counters6.outgoing_rate));
-        json_object_object_add(j_counters6, "last_updated", json_object_new_int64(client->counters6.last_updated));
-        json_object_object_add(j_client, "counters6", j_counters6);
-
+        populate_client_json(j_client, client);
         json_object_array_add(j_clients_array, j_client);
         client = client->next;
     }
@@ -962,34 +890,26 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
     /* Dual-track: ticket path needs token+gw_id; legacy needs ip/mac too. */
     if (!token_str || !gw_id_str || !once_auth) {
         debug(LOG_ERR, "Auth: Missing required fields (token/gw_id/once_auth)");
-        api_response_set_error(j_response, 1000, "Missing required fields in JSON response");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "Missing required fields in JSON response");
         return;
     }
 
     if (!has_ticket && cfg && cfg->portal_ticket_required) {
         debug(LOG_ERR, "Auth: portal_ticket required but missing");
-        api_response_set_error(j_response, 1000, "portal_ticket required");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "portal_ticket required");
         return;
     }
 
     if (!has_ticket && (!client_ip || !client_mac)) {
         debug(LOG_ERR, "Auth: Missing client_ip/client_mac for legacy auth");
-        api_response_set_error(j_response, 1000, "Missing required fields in JSON response");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "Missing required fields in JSON response");
         return;
     }
 
     t_gateway_setting *gw_setting = get_gateway_setting_by_id(gw_id_str);
     if (!gw_setting) {
         debug(LOG_ERR, "Auth: Gateway %s not found", gw_id_str);
-        api_response_set_error(j_response, 2000, "Gateway not found");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 2000, "Gateway not found");
         return;
     }
 
@@ -1011,16 +931,12 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
 
     if (has_ticket) {
         if (portal_ticket_verify(ticket_blob, &ticket_payload) != 0) {
-            api_response_set_error(j_response, 1001, "Invalid or expired portal_ticket");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            auth_send_error(transport, j_response, 1001, "Invalid or expired portal_ticket");
             return;
         }
         if (strcasecmp(ticket_payload.gw_id, gw_id_str) != 0) {
             debug(LOG_ERR, "Auth: ticket gw_id mismatch");
-            api_response_set_error(j_response, 1001, "portal_ticket gw_id mismatch");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            auth_send_error(transport, j_response, 1001, "portal_ticket gw_id mismatch");
             return;
         }
 
@@ -1033,9 +949,7 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
                 portal_ticket_normalize_mac(arp_mac, allow_mac, sizeof(allow_mac)) != 0 ||
                 strcasecmp(allow_mac, ticket_payload.mac) != 0) {
                 debug(LOG_ERR, "Auth: strict IP ARP check failed for %s", ticket_payload.ip);
-                api_response_set_error(j_response, 1001, "portal_ticket LAN check failed");
-                send_json_response(transport, j_response);
-                json_object_put(j_response);
+                auth_send_error(transport, j_response, 1001, "portal_ticket LAN check failed");
                 return;
             }
             snprintf(allow_mac, sizeof(allow_mac), "%s", ticket_payload.mac);
@@ -1054,9 +968,7 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
         }
 
         if (portal_ticket_consume(ticket_payload.tid) != 0) {
-            api_response_set_error(j_response, 1001, "portal_ticket already used");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            auth_send_error(transport, j_response, 1001, "portal_ticket already used");
             return;
         }
         /* Ignore bare client_ip/client_mac when ticket is present. */
@@ -1066,9 +978,7 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
         const char *client_mac_str = json_object_get_string(client_mac);
         if (!client_ip_str || !client_mac_str ||
             portal_ticket_normalize_mac(client_mac_str, allow_mac, sizeof(allow_mac)) != 0) {
-            api_response_set_error(j_response, 1000, "Invalid client_ip/client_mac");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            auth_send_error(transport, j_response, 1000, "Invalid client_ip/client_mac");
             return;
         }
         snprintf(allow_ip, sizeof(allow_ip), "%s", client_ip_str);
@@ -1081,9 +991,7 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
                 strcasecmp(norm, allow_mac) != 0) {
                 debug(LOG_ERR, "Auth: legacy ARP mac mismatch ip=%s expected=%s arp=%s",
                       allow_ip, allow_mac, norm);
-                api_response_set_error(j_response, 1001, "client_ip/client_mac LAN mismatch");
-                send_json_response(transport, j_response);
-                json_object_put(j_response);
+                auth_send_error(transport, j_response, 1001, "client_ip/client_mac LAN mismatch");
                 return;
             }
         }
@@ -1093,9 +1001,7 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
     if (client_list_find(allow_ip, allow_mac)) {
         UNLOCK_CLIENT_LIST();
         debug(LOG_DEBUG, "Auth: Client %s (%s) already authenticated", allow_mac, allow_ip);
-        api_response_set_error(j_response, 1002, "Client already authenticated");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1002, "Client already authenticated");
         return;
     }
 
@@ -1103,9 +1009,7 @@ void handle_auth_request(json_object *j_auth, api_transport_context_t *transport
     if (!client) {
         UNLOCK_CLIENT_LIST();
         debug(LOG_ERR, "Auth: Failed to add client %s (%s)", allow_mac, allow_ip);
-        api_response_set_error(j_response, 3001, "Failed to add client");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 3001, "Failed to add client");
         return;
     }
     client->auth_type = AUTH_TYPE_AUTH_SERVER;
@@ -1337,6 +1241,30 @@ void handle_get_aw_status_request(json_object *j_req, api_transport_context_t *t
     free(path_copy);
 }
 
+static void update_device_str_opt(json_object *j_device_info, const char *key,
+                                  size_t max_len, const char **out_val, const char *warn_msg)
+{
+    json_object *j_val = NULL;
+    if (!json_object_object_get_ex(j_device_info, key, &j_val))
+        return;
+    const char *s = json_object_get_string(j_val);
+    if (s && s[0] != '\0' && strlen(s) <= max_len) {
+        *out_val = s;
+        uci_set_value("wifidogx", "common", key, s);
+        debug(LOG_DEBUG, "Updated %s: %s", key, s);
+    } else {
+        debug(LOG_WARNING, "%s", warn_msg);
+    }
+}
+
+static void replace_if_set(char **dst, const char *val)
+{
+    if (!val)
+        return;
+    free(*dst);
+    *dst = safe_strdup(val);
+}
+
 void handle_update_device_info_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("update_device_info_response");
     json_object *j_device_info;
@@ -1345,9 +1273,7 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
 
     if (!json_object_object_get_ex(j_req, "device_info", &j_device_info)) {
         debug(LOG_ERR, "Update device info request missing 'device_info' field");
-        api_response_set_error(j_response, 1000, "Missing 'device_info' field in request");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1000, "Missing 'device_info' field in request");
         return;
     }
 
@@ -1357,62 +1283,11 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
     const char *ap_latitude_in = NULL;
     const char *location_id_in = NULL;
 
-    json_object *j_ap_device_id, *j_ap_mac_address, *j_ap_longitude, *j_ap_latitude, *j_location_id;
-
-    if (json_object_object_get_ex(j_device_info, "ap_device_id", &j_ap_device_id)) {
-        const char *ap_device_id = json_object_get_string(j_ap_device_id);
-        if (ap_device_id && strlen(ap_device_id) > 0 && strlen(ap_device_id) <= 64) {
-            ap_device_id_in = ap_device_id;
-            uci_set_value("wifidogx", "common", "ap_device_id", ap_device_id);
-            debug(LOG_DEBUG, "Updated ap_device_id: %s", ap_device_id);
-        } else {
-            debug(LOG_WARNING, "Invalid ap_device_id length");
-        }
-    }
-
-    if (json_object_object_get_ex(j_device_info, "ap_mac_address", &j_ap_mac_address)) {
-        const char *ap_mac_address = json_object_get_string(j_ap_mac_address);
-        if (ap_mac_address && strlen(ap_mac_address) > 0 && strlen(ap_mac_address) <= 18) {
-            ap_mac_address_in = ap_mac_address;
-            uci_set_value("wifidogx", "common", "ap_mac_address", ap_mac_address);
-            debug(LOG_DEBUG, "Updated ap_mac_address: %s", ap_mac_address);
-        } else {
-            debug(LOG_WARNING, "Invalid ap_mac_address format");
-        }
-    }
-
-    if (json_object_object_get_ex(j_device_info, "ap_longitude", &j_ap_longitude)) {
-        const char *ap_longitude = json_object_get_string(j_ap_longitude);
-        if (ap_longitude && strlen(ap_longitude) > 0 && strlen(ap_longitude) <= 32) {
-            ap_longitude_in = ap_longitude;
-            uci_set_value("wifidogx", "common", "ap_longitude", ap_longitude);
-            debug(LOG_DEBUG, "Updated ap_longitude: %s", ap_longitude);
-        } else {
-            debug(LOG_WARNING, "Invalid ap_longitude format");
-        }
-    }
-
-    if (json_object_object_get_ex(j_device_info, "ap_latitude", &j_ap_latitude)) {
-        const char *ap_latitude = json_object_get_string(j_ap_latitude);
-        if (ap_latitude && strlen(ap_latitude) > 0 && strlen(ap_latitude) <= 32) {
-            ap_latitude_in = ap_latitude;
-            uci_set_value("wifidogx", "common", "ap_latitude", ap_latitude);
-            debug(LOG_DEBUG, "Updated ap_latitude: %s", ap_latitude);
-        } else {
-            debug(LOG_WARNING, "Invalid ap_latitude format");
-        }
-    }
-
-    if (json_object_object_get_ex(j_device_info, "location_id", &j_location_id)) {
-        const char *location_id = json_object_get_string(j_location_id);
-        if (location_id && strlen(location_id) > 0 && strlen(location_id) <= 64) {
-            location_id_in = location_id;
-            uci_set_value("wifidogx", "common", "location_id", location_id);
-            debug(LOG_DEBUG, "Updated location_id: %s", location_id);
-        } else {
-            debug(LOG_WARNING, "Invalid location_id format");
-        }
-    }
+    update_device_str_opt(j_device_info, "ap_device_id", 64, &ap_device_id_in, "Invalid ap_device_id length");
+    update_device_str_opt(j_device_info, "ap_mac_address", 18, &ap_mac_address_in, "Invalid ap_mac_address format");
+    update_device_str_opt(j_device_info, "ap_longitude", 32, &ap_longitude_in, "Invalid ap_longitude format");
+    update_device_str_opt(j_device_info, "ap_latitude", 32, &ap_latitude_in, "Invalid ap_latitude format");
+    update_device_str_opt(j_device_info, "location_id", 64, &location_id_in, "Invalid location_id format");
 
     LOCK_CONFIG();
     t_device_info *device_info = get_device_info();
@@ -1421,26 +1296,11 @@ void handle_update_device_info_request(json_object *j_req, api_transport_context
         memset(device_info, 0, sizeof(t_device_info));
         config_get_config()->device_info = device_info;
     }
-    if (ap_device_id_in) {
-        free(device_info->ap_device_id);
-        device_info->ap_device_id = safe_strdup(ap_device_id_in);
-    }
-    if (ap_mac_address_in) {
-        free(device_info->ap_mac_address);
-        device_info->ap_mac_address = safe_strdup(ap_mac_address_in);
-    }
-    if (ap_longitude_in) {
-        free(device_info->ap_longitude);
-        device_info->ap_longitude = safe_strdup(ap_longitude_in);
-    }
-    if (ap_latitude_in) {
-        free(device_info->ap_latitude);
-        device_info->ap_latitude = safe_strdup(ap_latitude_in);
-    }
-    if (location_id_in) {
-        free(device_info->location_id);
-        device_info->location_id = safe_strdup(location_id_in);
-    }
+    replace_if_set(&device_info->ap_device_id, ap_device_id_in);
+    replace_if_set(&device_info->ap_mac_address, ap_mac_address_in);
+    replace_if_set(&device_info->ap_longitude, ap_longitude_in);
+    replace_if_set(&device_info->ap_latitude, ap_latitude_in);
+    replace_if_set(&device_info->location_id, location_id_in);
     UNLOCK_CONFIG();
 
     api_response_set_success(j_response, "Device info updated successfully");
@@ -1523,17 +1383,13 @@ void handle_set_privileged_ops_request(json_object *j_req, api_transport_context
     s_config *cfg;
 
     if (!j_req) {
-        api_response_set_error(j_response, 1001, "Invalid request");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1001, "Invalid request");
         return;
     }
 
     if (!json_object_object_get_ex(j_req, "enable", &j_enable) &&
         !json_object_object_get_ex(j_req, "enabled", &j_enable)) {
-        api_response_set_error(j_response, 1001, "Missing enable field");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1001, "Missing enable field");
         return;
     }
 
@@ -1545,9 +1401,7 @@ void handle_set_privileged_ops_request(json_object *j_req, api_transport_context
         enable = (s && (strcmp(s, "1") == 0 || strcasecmp(s, "true") == 0 ||
                         strcasecmp(s, "yes") == 0)) ? 1 : 0;
     } else {
-        api_response_set_error(j_response, 1001, "Invalid enable field");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 1001, "Invalid enable field");
         return;
     }
 
@@ -1565,13 +1419,9 @@ void handle_set_privileged_ops_request(json_object *j_req, api_transport_context
         UNLOCK_CONFIG();
 
         if (!expected || !privileged_ops_secrets_equal(provided, expected)) {
-            if (expected) {
-                free(expected);
-            }
+            free(expected);
             debug(LOG_WARNING, "set_privileged_ops rejected: bad secret");
-            api_response_set_error(j_response, 1003, "Invalid secret");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            auth_send_error(transport, j_response, 1003, "Invalid secret");
             return;
         }
         free(expected);
@@ -1619,13 +1469,17 @@ void handle_get_privileged_ops_request(json_object *j_req, api_transport_context
     json_object_put(j_response);
 }
 
-void handle_get_trusted_domains_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("get_trusted_domains_response");
+static void handle_get_domains_common(api_transport_context_t *transport,
+                                    const char *resp_type,
+                                    t_domain_trusted *(*get_fn)(void),
+                                    const char *desc)
+{
+    json_object *j_response = api_response_new(resp_type);
     json_object *j_data = api_response_get_data(j_response);
     json_object *j_domains = json_object_new_array();
 
     LOCK_DOMAIN();
-    t_domain_trusted *trusted_domains = get_trusted_domains();
+    t_domain_trusted *trusted_domains = get_fn();
     for (t_domain_trusted *d = trusted_domains; d; d = d->next) {
         if (d->domain)
             json_object_array_add(j_domains, json_object_new_string(d->domain));
@@ -1634,15 +1488,23 @@ void handle_get_trusted_domains_request(json_object *j_req, api_transport_contex
 
     if (j_data) {
         json_object_object_add(j_data, "domains", j_domains);
+    } else {
+        json_object_put(j_domains);
     }
     api_response_set_success(j_response, "OK");
 
     json_object *j_fd = json_object_new_object();
-    json_object_object_add(j_fd, "domains", json_object_new_string("Array of trusted domain strings (exact hostnames)"));
+    json_object_object_add(j_fd, "domains", json_object_new_string(desc));
     json_object_object_add(j_response, "field_descriptions", j_fd);
 
     send_json_response(transport, j_response);
     json_object_put(j_response);
+}
+
+void handle_get_trusted_domains_request(json_object *j_req, api_transport_context_t *transport) {
+    (void)j_req;
+    handle_get_domains_common(transport, "get_trusted_domains_response", get_trusted_domains,
+                              "Array of trusted domain strings (exact hostnames)");
 }
 
 static bool
@@ -1677,9 +1539,7 @@ void handle_sync_trusted_domain_request(json_object *j_req, api_transport_contex
 
     if (!j_req || !json_object_object_get_ex(j_req, "domains", &j_domains) ||
         !json_object_is_type(j_domains, json_type_array)) {
-        api_response_set_error(j_response, 400, "Missing or invalid 'domains' array");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 400, "Missing or invalid 'domains' array");
         return;
     }
 
@@ -1712,29 +1572,10 @@ void handle_sync_trusted_domain_request(json_object *j_req, api_transport_contex
 }
 
 void handle_get_trusted_wildcard_domains_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("get_trusted_wildcard_domains_response");
-    json_object *j_data = api_response_get_data(j_response);
-    json_object *j_domains = json_object_new_array();
-
-    LOCK_DOMAIN();
-    t_domain_trusted *trusted_domains = get_trusted_wildcard_domains();
-    for (t_domain_trusted *d = trusted_domains; d; d = d->next) {
-        if (d->domain)
-            json_object_array_add(j_domains, json_object_new_string(d->domain));
-    }
-    UNLOCK_DOMAIN();
-
-    if (j_data) {
-        json_object_object_add(j_data, "domains", j_domains);
-    }
-    api_response_set_success(j_response, "OK");
-
-    json_object *j_fd = json_object_new_object();
-    json_object_object_add(j_fd, "domains", json_object_new_string("Array of trusted wildcard domain strings (may include leading '*.' patterns)"));
-    json_object_object_add(j_response, "field_descriptions", j_fd);
-
-    send_json_response(transport, j_response);
-    json_object_put(j_response);
+    (void)j_req;
+    handle_get_domains_common(transport, "get_trusted_wildcard_domains_response",
+                              get_trusted_wildcard_domains,
+                              "Array of trusted wildcard domain strings (may include leading '*.' patterns)");
 }
 
 void handle_sync_trusted_wildcard_domains_request(json_object *j_req, api_transport_context_t *transport) {
@@ -1743,9 +1584,7 @@ void handle_sync_trusted_wildcard_domains_request(json_object *j_req, api_transp
 
     if (!j_req || !json_object_object_get_ex(j_req, "domains", &j_domains) ||
         !json_object_is_type(j_domains, json_type_array)) {
-        api_response_set_error(j_response, 400, "Missing or invalid 'domains' array");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        auth_send_error(transport, j_response, 400, "Missing or invalid 'domains' array");
         return;
     }
 
@@ -1773,12 +1612,15 @@ void handle_sync_trusted_wildcard_domains_request(json_object *j_req, api_transp
     json_object_put(j_response);
 }
 
-void handle_get_trusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("get_trusted_mac_response");
+static void handle_get_mac_list_common(api_transport_context_t *transport,
+                                     const char *resp_type, int mac_type,
+                                     const char *desc)
+{
+    json_object *j_response = api_response_new(resp_type);
     json_object *j_data = api_response_get_data(j_response);
     json_object *j_macs = json_object_new_array();
 
-    char *macs = mqtt_get_serialize_maclist(TRUSTED_MAC);
+    char *macs = mqtt_get_serialize_maclist(mac_type);
     if (macs && strlen(macs) > 0) {
         char *saveptr = NULL;
         char *token = strtok_r(macs, ",", &saveptr);
@@ -1788,19 +1630,29 @@ void handle_get_trusted_mac_request(json_object *j_req, api_transport_context_t 
             token = strtok_r(NULL, ",", &saveptr);
         }
     }
-    if (macs) free(macs);
+    free(macs);
 
     if (j_data) {
         json_object_object_add(j_data, "macs", j_macs);
+    } else {
+        json_object_put(j_macs);
     }
     api_response_set_success(j_response, "OK");
 
-    json_object *j_fd = json_object_new_object();
-    json_object_object_add(j_fd, "macs", json_object_new_string("Array of trusted MAC address strings (format aa:bb:cc:dd:ee:ff)"));
-    json_object_object_add(j_response, "field_descriptions", j_fd);
+    if (desc) {
+        json_object *j_fd = json_object_new_object();
+        json_object_object_add(j_fd, "macs", json_object_new_string(desc));
+        json_object_object_add(j_response, "field_descriptions", j_fd);
+    }
 
     send_json_response(transport, j_response);
     json_object_put(j_response);
+}
+
+void handle_get_trusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
+    (void)j_req;
+    handle_get_mac_list_common(transport, "get_trusted_mac_response", TRUSTED_MAC,
+                               "Array of trusted MAC address strings (format aa:bb:cc:dd:ee:ff)");
 }
 
 static int
@@ -1896,75 +1748,43 @@ sync_mac_list_common(json_object *j_macs, bool is_trusted, json_object *j_respon
     return 0;
 }
 
-void handle_sync_trusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("sync_trusted_mac_response");
+static void handle_sync_mac_list_common(json_object *j_req, api_transport_context_t *transport,
+                                      const char *resp_type, bool is_trusted,
+                                      bool allow_values_alias, const char *ok_msg)
+{
+    json_object *j_response = api_response_new(resp_type);
     json_object *j_macs = NULL;
 
     bool has_macs = j_req && json_object_object_get_ex(j_req, "macs", &j_macs);
-    bool has_vals = !has_macs && j_req && json_object_object_get_ex(j_req, "values", &j_macs);
+    bool has_vals = allow_values_alias && !has_macs && j_req &&
+                    json_object_object_get_ex(j_req, "values", &j_macs);
     if ((!has_macs && !has_vals) || !j_macs || !json_object_is_type(j_macs, json_type_array)) {
-        api_response_set_error(j_response, 400, "Missing or invalid 'macs' array");
+        auth_send_error(transport, j_response, 400, "Missing or invalid 'macs' array");
+        return;
+    }
+
+    if (sync_mac_list_common(j_macs, is_trusted, j_response) != 0) {
         send_json_response(transport, j_response);
         json_object_put(j_response);
         return;
     }
 
-    if (sync_mac_list_common(j_macs, true, j_response) != 0) {
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
-        return;
-    }
-
-    api_response_set_success(j_response, "Trusted MACs synchronized successfully");
+    api_response_set_success(j_response, ok_msg);
     send_json_response(transport, j_response);
     json_object_put(j_response);
+}
+
+void handle_sync_trusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
+    handle_sync_mac_list_common(j_req, transport, "sync_trusted_mac_response",
+                                true, true, "Trusted MACs synchronized successfully");
 }
 
 void handle_get_untrusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("get_untrusted_mac_response");
-    json_object *j_data = api_response_get_data(j_response);
-    json_object *j_macs = json_object_new_array();
-
-    char *macs = mqtt_get_serialize_maclist(UNTRUSTED_MAC);
-    if (macs && strlen(macs) > 0) {
-        char *saveptr = NULL;
-        char *token = strtok_r(macs, ",", &saveptr);
-        while (token) {
-            trim_newline(token);
-            json_object_array_add(j_macs, json_object_new_string(token));
-            token = strtok_r(NULL, ",", &saveptr);
-        }
-    }
-    if (macs) free(macs);
-
-    if (j_data) {
-        json_object_object_add(j_data, "macs", j_macs);
-    } else {
-        json_object_put(j_macs);
-    }
-    api_response_set_success(j_response, "OK");
-    send_json_response(transport, j_response);
-    json_object_put(j_response);
+    (void)j_req;
+    handle_get_mac_list_common(transport, "get_untrusted_mac_response", UNTRUSTED_MAC, NULL);
 }
 
 void handle_sync_untrusted_mac_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_response = api_response_new("sync_untrusted_mac_response");
-    json_object *j_macs = NULL;
-
-    if (!j_req || !json_object_object_get_ex(j_req, "macs", &j_macs) || !json_object_is_type(j_macs, json_type_array)) {
-        api_response_set_error(j_response, 400, "Missing or invalid 'macs' array");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
-        return;
-    }
-
-    if (sync_mac_list_common(j_macs, false, j_response) != 0) {
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
-        return;
-    }
-
-    api_response_set_success(j_response, "Untrusted MACs synchronized successfully");
-    send_json_response(transport, j_response);
-    json_object_put(j_response);
+    handle_sync_mac_list_common(j_req, transport, "sync_untrusted_mac_response",
+                                false, false, "Untrusted MACs synchronized successfully");
 }

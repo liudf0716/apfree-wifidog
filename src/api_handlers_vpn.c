@@ -59,320 +59,18 @@ static void append_uci_option_to_json(struct uci_option *opt, json_object *j_tar
     }
 }
 
-static int ipsec_add_list_option_with_ctx(struct uci_context *ctx, const char *section_name, const char *option_name, json_object *j_arr)
+static void vpn_send_resp_error(api_transport_context_t *transport, json_object *j_resp,
+                                int code, const char *msg)
 {
-    if (!ctx || !section_name || !option_name || !j_arr || !json_object_is_type(j_arr, json_type_array)) {
-        return -1;
-    }
-
-    int count = (int)json_object_array_length(j_arr);
-    for (int i = 0; i < count; i++) {
-        json_object *item = json_object_array_get_idx(j_arr, i);
-        if (!item) continue;
-
-        char value_buf[64];
-        const char *value_str = NULL;
-        if (json_value_to_uci_string(item, value_buf, sizeof(value_buf), &value_str) != 0 || !value_str) {
-            continue;
-        }
-
-        char path[256];
-        int n = snprintf(path, sizeof(path), "ipsec.%s.%s", section_name, option_name);
-        if (n <= 0 || n >= (int)sizeof(path)) {
-            return -1;
-        }
-
-        struct uci_ptr ptr;
-        memset(&ptr, 0, sizeof(ptr));
-        if (uci_lookup_ptr(ctx, &ptr, path, true) != UCI_OK) {
-            return -1;
-        }
-
-        ptr.value = (char *)value_str;
-        if (uci_add_list(ctx, &ptr) != UCI_OK) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-static int ipsec_add_section_from_json(struct uci_context *ctx, struct uci_package *pkg, const char *section_type, json_object *j_section)
-{
-    if (!ctx || !pkg || !section_type || !j_section || !json_object_is_type(j_section, json_type_object)) {
-        return -1;
-    }
-
-    const char *sec_name = NULL;
-
-    // Check if a named section is requested via "_name" field
-    json_object *j_name = json_object_object_get(j_section, "_name");
-    if (j_name && json_object_is_type(j_name, json_type_string)) {
-        sec_name = json_object_get_string(j_name);
-    }
-
-    if (sec_name && sec_name[0] != '\0') {
-        // Create a named section (e.g. config crypto_proposal 'p1')
-        if (uci_add_named_section_with_ctx(ctx, "ipsec", sec_name, section_type) != 0) {
-            return -1;
-        }
-    } else {
-        // Create an anonymous section (e.g. config ipsec)
-        struct uci_section *new_sec = NULL;
-        if (uci_add_section(ctx, pkg, section_type, &new_sec) != UCI_OK || !new_sec || !new_sec->e.name) {
-            return -1;
-        }
-        sec_name = new_sec->e.name;
-    }
-
-    json_object_object_foreach(j_section, key, val) {
-        if (!key || strcmp(key, "_name") == 0 || !val) {
-            continue;
-        }
-
-        if (json_object_is_type(val, json_type_array)) {
-            if (ipsec_add_list_option_with_ctx(ctx, sec_name, key, val) != 0) {
-                return -1;
-            }
-            continue;
-        }
-
-        char value_buf[64];
-        const char *value_str = NULL;
-        if (json_value_to_uci_string(val, value_buf, sizeof(value_buf), &value_str) != 0 || !value_str) {
-            continue;
-        }
-
-        if (uci_set_option_with_ctx(ctx, "ipsec", sec_name, key, value_str) != 0) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-void handle_get_ipsec_vpn_request(json_object *j_req, api_transport_context_t *transport) {
-    (void)j_req;
-
-    json_object *j_response = api_response_new("get_ipsec_vpn_response");
-    json_object *j_data = api_response_get_data(j_response);
-    json_object *j_proposals = json_object_new_array();
-    json_object *j_tunnels = json_object_new_array();
-    json_object *j_remotes = json_object_new_array();
-
-    struct uci_context *ctx = NULL;
-    struct uci_package *pkg = NULL;
-    if (uci_open_package("ipsec", &ctx, &pkg) != 0) {
-        json_object_put(j_proposals);
-        json_object_put(j_tunnels);
-        json_object_put(j_remotes);
-        api_response_set_error(j_response, 3001, "Failed to open ipsec config");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
-        return;
-    }
-
-    struct uci_element *e = NULL;
-    uci_foreach_element(&pkg->sections, e) {
-        struct uci_section *sec = uci_to_section(e);
-        if (!sec || !sec->type || !sec->e.name) continue;
-
-        json_object *j_section = json_object_new_object();
-        json_object_object_add(j_section, "_name", json_object_new_string(sec->e.name));
-
-        struct uci_element *oe = NULL;
-        uci_foreach_element(&sec->options, oe) {
-            struct uci_option *opt = uci_to_option(oe);
-            append_uci_option_to_json(opt, j_section);
-        }
-
-        if (strcmp(sec->type, "ipsec") == 0) {
-            if (!json_object_object_get(j_data, "global")) {
-                json_object_object_add(j_data, "global", j_section);
-            } else {
-                json_object_put(j_section);
-            }
-        } else if (strcmp(sec->type, "crypto_proposal") == 0) {
-            json_object_array_add(j_proposals, j_section);
-        } else if (strcmp(sec->type, "tunnel") == 0) {
-            json_object_array_add(j_tunnels, j_section);
-        } else if (strcmp(sec->type, "remote") == 0) {
-            json_object_array_add(j_remotes, j_section);
-        } else {
-            json_object_put(j_section);
-        }
-    }
-
-    uci_close_package(ctx, pkg);
-
-    json_object_object_add(j_data, "crypto_proposals", j_proposals);
-    json_object_object_add(j_data, "tunnels", j_tunnels);
-    json_object_object_add(j_data, "remotes", j_remotes);
-
-    api_response_set_success(j_response, "OK");
-    send_json_response(transport, j_response);
-    json_object_put(j_response);
-}
-
-void handle_set_ipsec_vpn_request(json_object *j_req, api_transport_context_t *transport) {
-    json_object *j_data = json_object_object_get(j_req, "data");
-    if (!j_data || !json_object_is_type(j_data, json_type_object)) {
-        json_object *j_err = api_response_new("set_ipsec_vpn_response");
-        api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
-        return;
-    }
-
-    struct uci_context *ctx = NULL;
-    struct uci_package *pkg = NULL;
-    if (uci_open_package("ipsec", &ctx, &pkg) != 0) {
-        json_object *j_err = api_response_new("set_ipsec_vpn_response");
-        api_response_set_error(j_err, 3001, "Failed to open ipsec config");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
-        return;
-    }
-
-    int rc = 0;
-
-    char old_sections[128][128];
-    int old_count = 0;
-    struct uci_element *e = NULL;
-    uci_foreach_element(&pkg->sections, e) {
-        if (!e->name || e->name[0] == '\0') continue;
-        if (old_count >= (int)(sizeof(old_sections) / sizeof(old_sections[0]))) break;
-        strncpy(old_sections[old_count], e->name, sizeof(old_sections[old_count]) - 1);
-        old_sections[old_count][sizeof(old_sections[old_count]) - 1] = '\0';
-        old_count++;
-    }
-
-    for (int i = 0; i < old_count; i++) {
-        if (uci_delete_section_with_ctx(ctx, "ipsec", old_sections[i]) != 0) {
-            rc = -1;
-            break;
-        }
-    }
-
-    if (rc == 0) {
-        json_object *j_global = json_object_object_get(j_data, "global");
-        if (j_global && json_object_is_type(j_global, json_type_object)) {
-            if (ipsec_add_section_from_json(ctx, pkg, "ipsec", j_global) != 0) {
-                rc = -1;
-            }
-        }
-    }
-
-    if (rc == 0) {
-        json_object *j_props = json_object_object_get(j_data, "crypto_proposals");
-        if (j_props && json_object_is_type(j_props, json_type_array)) {
-            int n = (int)json_object_array_length(j_props);
-            for (int i = 0; i < n; i++) {
-                json_object *obj = json_object_array_get_idx(j_props, i);
-                if (obj && json_object_is_type(obj, json_type_object)) {
-                    if (ipsec_add_section_from_json(ctx, pkg, "crypto_proposal", obj) != 0) {
-                        rc = -1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (rc == 0) {
-        json_object *j_tns = json_object_object_get(j_data, "tunnels");
-        if (j_tns && json_object_is_type(j_tns, json_type_array)) {
-            int n = (int)json_object_array_length(j_tns);
-            for (int i = 0; i < n; i++) {
-                json_object *obj = json_object_array_get_idx(j_tns, i);
-                if (obj && json_object_is_type(obj, json_type_object)) {
-                    if (ipsec_add_section_from_json(ctx, pkg, "tunnel", obj) != 0) {
-                        rc = -1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (rc == 0) {
-        json_object *j_rms = json_object_object_get(j_data, "remotes");
-        if (j_rms && json_object_is_type(j_rms, json_type_array)) {
-            int n = (int)json_object_array_length(j_rms);
-            for (int i = 0; i < n; i++) {
-                json_object *obj = json_object_array_get_idx(j_rms, i);
-                if (obj && json_object_is_type(obj, json_type_object)) {
-                    if (ipsec_add_section_from_json(ctx, pkg, "remote", obj) != 0) {
-                        rc = -1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (rc == 0 && uci_save_commit_package_with_ctx(ctx, &pkg) != 0) {
-        rc = -1;
-    }
-
-    uci_close_package(ctx, pkg);
-
-    if (rc != 0) {
-        json_object *j_err = api_response_new("set_ipsec_vpn_response");
-        api_response_set_error(j_err, 3000, "Failed to update ipsec config");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
-        return;
-    }
-
-    json_object *j_resp = api_response_new("set_ipsec_vpn_response");
-    api_response_set_success(j_resp, "IPsec VPN configuration updated");
+    api_response_set_error(j_resp, code, msg);
     send_json_response(transport, j_resp);
     json_object_put(j_resp);
 }
 
-void handle_get_ipsec_vpn_status_request(json_object *j_req, api_transport_context_t *transport) {
-    (void)j_req;
-
-    json_object *j_resp = api_response_new("get_ipsec_vpn_status_response");
-    json_object *j_data = api_response_get_data(j_resp);
-    char *out = NULL;
-    int exit_code = 0;
-
-    int rc = run_command_capture("swanctl -l 2>&1", &out, &exit_code);
-    if (rc != 0) {
-        api_response_set_error(j_resp, 3000, "Failed to execute swanctl -l");
-        if (j_data) {
-            json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
-            json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
-        }
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
-        free(out);
-        return;
-    }
-
-    if (exit_code != 0) {
-        api_response_set_error(j_resp, 3000, "swanctl -l returned non-zero exit code");
-        if (j_data) {
-            json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
-            json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
-        }
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
-        free(out);
-        return;
-    }
-
-    api_response_set_success(j_resp, "OK");
-    if (j_data) {
-        json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
-        json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
-    }
-    send_json_response(transport, j_resp);
-    json_object_put(j_resp);
-
-    free(out);
+static void vpn_send_error(api_transport_context_t *transport, const char *resp_type,
+                           int code, const char *msg)
+{
+    vpn_send_resp_error(transport, api_response_new(resp_type), code, msg);
 }
 
 static int add_list_option_with_ctx(struct uci_context *ctx, const char *package_name, const char *section_name, const char *option_name, json_object *j_arr)
@@ -449,6 +147,215 @@ static int set_named_section_options_from_json(struct uci_context *ctx, const ch
     return 0;
 }
 
+static int ipsec_add_section_from_json(struct uci_context *ctx, struct uci_package *pkg, const char *section_type, json_object *j_section)
+{
+    if (!ctx || !pkg || !section_type || !j_section || !json_object_is_type(j_section, json_type_object)) {
+        return -1;
+    }
+
+    const char *sec_name = NULL;
+
+    // Check if a named section is requested via "_name" field
+    json_object *j_name = json_object_object_get(j_section, "_name");
+    if (j_name && json_object_is_type(j_name, json_type_string)) {
+        sec_name = json_object_get_string(j_name);
+    }
+
+    if (sec_name && sec_name[0] != '\0') {
+        // Create a named section (e.g. config crypto_proposal 'p1')
+        if (uci_add_named_section_with_ctx(ctx, "ipsec", sec_name, section_type) != 0) {
+            return -1;
+        }
+    } else {
+        // Create an anonymous section (e.g. config ipsec)
+        struct uci_section *new_sec = NULL;
+        if (uci_add_section(ctx, pkg, section_type, &new_sec) != UCI_OK || !new_sec || !new_sec->e.name) {
+            return -1;
+        }
+        sec_name = new_sec->e.name;
+    }
+
+    static const char *ipsec_skip_keys[] = { "_name" };
+    return set_named_section_options_from_json(ctx, "ipsec", sec_name, j_section, ipsec_skip_keys, 1);
+}
+
+void handle_get_ipsec_vpn_request(json_object *j_req, api_transport_context_t *transport) {
+    (void)j_req;
+
+    json_object *j_response = api_response_new("get_ipsec_vpn_response");
+    json_object *j_data = api_response_get_data(j_response);
+    json_object *j_proposals = json_object_new_array();
+    json_object *j_tunnels = json_object_new_array();
+    json_object *j_remotes = json_object_new_array();
+
+    struct uci_context *ctx = NULL;
+    struct uci_package *pkg = NULL;
+    if (uci_open_package("ipsec", &ctx, &pkg) != 0) {
+        json_object_put(j_proposals);
+        json_object_put(j_tunnels);
+        json_object_put(j_remotes);
+        vpn_send_resp_error(transport, j_response, 3001, "Failed to open ipsec config");
+        return;
+    }
+
+    struct uci_element *e = NULL;
+    uci_foreach_element(&pkg->sections, e) {
+        struct uci_section *sec = uci_to_section(e);
+        if (!sec || !sec->type || !sec->e.name) continue;
+
+        json_object *j_section = json_object_new_object();
+        json_object_object_add(j_section, "_name", json_object_new_string(sec->e.name));
+
+        struct uci_element *oe = NULL;
+        uci_foreach_element(&sec->options, oe) {
+            struct uci_option *opt = uci_to_option(oe);
+            append_uci_option_to_json(opt, j_section);
+        }
+
+        if (strcmp(sec->type, "ipsec") == 0) {
+            if (!json_object_object_get(j_data, "global")) {
+                json_object_object_add(j_data, "global", j_section);
+            } else {
+                json_object_put(j_section);
+            }
+        } else if (strcmp(sec->type, "crypto_proposal") == 0) {
+            json_object_array_add(j_proposals, j_section);
+        } else if (strcmp(sec->type, "tunnel") == 0) {
+            json_object_array_add(j_tunnels, j_section);
+        } else if (strcmp(sec->type, "remote") == 0) {
+            json_object_array_add(j_remotes, j_section);
+        } else {
+            json_object_put(j_section);
+        }
+    }
+
+    uci_close_package(ctx, pkg);
+
+    json_object_object_add(j_data, "crypto_proposals", j_proposals);
+    json_object_object_add(j_data, "tunnels", j_tunnels);
+    json_object_object_add(j_data, "remotes", j_remotes);
+
+    api_response_set_success(j_response, "OK");
+    send_json_response(transport, j_response);
+    json_object_put(j_response);
+}
+
+void handle_set_ipsec_vpn_request(json_object *j_req, api_transport_context_t *transport) {
+    json_object *j_data = json_object_object_get(j_req, "data");
+    if (!j_data || !json_object_is_type(j_data, json_type_object)) {
+        vpn_send_error(transport, "set_ipsec_vpn_response", 1000, "Missing or invalid 'data' object");
+        return;
+    }
+
+    struct uci_context *ctx = NULL;
+    struct uci_package *pkg = NULL;
+    if (uci_open_package("ipsec", &ctx, &pkg) != 0) {
+        vpn_send_error(transport, "set_ipsec_vpn_response", 3001, "Failed to open ipsec config");
+        return;
+    }
+
+    int rc = 0;
+
+    char old_sections[128][128];
+    int old_count = 0;
+    struct uci_element *e = NULL;
+    uci_foreach_element(&pkg->sections, e) {
+        if (!e->name || e->name[0] == '\0') continue;
+        if (old_count >= (int)(sizeof(old_sections) / sizeof(old_sections[0]))) break;
+        strncpy(old_sections[old_count], e->name, sizeof(old_sections[old_count]) - 1);
+        old_sections[old_count][sizeof(old_sections[old_count]) - 1] = '\0';
+        old_count++;
+    }
+
+    for (int i = 0; i < old_count; i++) {
+        if (uci_delete_section_with_ctx(ctx, "ipsec", old_sections[i]) != 0) {
+            rc = -1;
+            break;
+        }
+    }
+
+    if (rc == 0) {
+        json_object *j_global = json_object_object_get(j_data, "global");
+        if (j_global && json_object_is_type(j_global, json_type_object)) {
+            if (ipsec_add_section_from_json(ctx, pkg, "ipsec", j_global) != 0) {
+                rc = -1;
+            }
+        }
+    }
+
+    static const struct {
+        const char *json_key;
+        const char *uci_type;
+    } ipsec_arrays[] = {
+        { "crypto_proposals", "crypto_proposal" },
+        { "tunnels", "tunnel" },
+        { "remotes", "remote" },
+    };
+    for (size_t k = 0; rc == 0 && k < sizeof(ipsec_arrays) / sizeof(ipsec_arrays[0]); k++) {
+        json_object *j_arr = json_object_object_get(j_data, ipsec_arrays[k].json_key);
+        if (!j_arr || !json_object_is_type(j_arr, json_type_array))
+            continue;
+        int n = (int)json_object_array_length(j_arr);
+        for (int i = 0; i < n; i++) {
+            json_object *obj = json_object_array_get_idx(j_arr, i);
+            if (obj && json_object_is_type(obj, json_type_object)) {
+                if (ipsec_add_section_from_json(ctx, pkg, ipsec_arrays[k].uci_type, obj) != 0) {
+                    rc = -1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (rc == 0 && uci_save_commit_package_with_ctx(ctx, &pkg) != 0) {
+        rc = -1;
+    }
+
+    uci_close_package(ctx, pkg);
+
+    if (rc != 0) {
+        vpn_send_error(transport, "set_ipsec_vpn_response", 3000, "Failed to update ipsec config");
+        return;
+    }
+
+    json_object *j_resp = api_response_new("set_ipsec_vpn_response");
+    api_response_set_success(j_resp, "IPsec VPN configuration updated");
+    send_json_response(transport, j_resp);
+    json_object_put(j_resp);
+}
+
+static void vpn_handle_status_cmd(api_transport_context_t *transport, const char *resp_type,
+                                  const char *cmd, const char *cmd_label)
+{
+    json_object *j_resp = api_response_new(resp_type);
+    json_object *j_data = api_response_get_data(j_resp);
+    char *out = NULL;
+    int exit_code = 0;
+
+    int rc = run_command_capture(cmd, &out, &exit_code);
+    if (rc != 0 || exit_code != 0) {
+        char err_msg[96];
+        snprintf(err_msg, sizeof(err_msg),
+                 rc != 0 ? "Failed to execute %s" : "%s returned non-zero exit code", cmd_label);
+        api_response_set_error(j_resp, 3000, err_msg);
+    } else {
+        api_response_set_success(j_resp, "OK");
+    }
+    if (j_data) {
+        json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
+        json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
+    }
+    send_json_response(transport, j_resp);
+    json_object_put(j_resp);
+    free(out);
+}
+
+void handle_get_ipsec_vpn_status_request(json_object *j_req, api_transport_context_t *transport) {
+    (void)j_req;
+    vpn_handle_status_cmd(transport, "get_ipsec_vpn_status_response",
+                          "swanctl -l 2>&1", "swanctl -l");
+}
+
 #define WG_IFACE_NAME "wg0"
 #define WG_PEER_SECTION_TYPE "wireguard_" WG_IFACE_NAME
 
@@ -461,9 +368,7 @@ void handle_get_wireguard_vpn_request(json_object *j_req, api_transport_context_
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package("network", &ctx, &pkg) != 0) {
-        api_response_set_error(j_response, 3001, "Failed to open network config");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        vpn_send_resp_error(transport, j_response, 3001, "Failed to open network config");
         return;
     }
 
@@ -523,29 +428,20 @@ void handle_get_wireguard_vpn_request(json_object *j_req, api_transport_context_
 void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_data = json_object_object_get(j_req, "data");
     if (!j_data || !json_object_is_type(j_data, json_type_object)) {
-        json_object *j_err = api_response_new("set_wireguard_vpn_response");
-        api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        vpn_send_error(transport, "set_wireguard_vpn_response", 1000, "Missing or invalid 'data' object");
         return;
     }
 
     json_object *j_interface = json_object_object_get(j_data, "interface");
     if (!j_interface || !json_object_is_type(j_interface, json_type_object)) {
-        json_object *j_err = api_response_new("set_wireguard_vpn_response");
-        api_response_set_error(j_err, 1000, "Missing or invalid 'interface' object");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        vpn_send_error(transport, "set_wireguard_vpn_response", 1000, "Missing or invalid 'interface' object");
         return;
     }
 
     struct uci_context *ctx = NULL;
     struct uci_package *pkg = NULL;
     if (uci_open_package("network", &ctx, &pkg) != 0) {
-        json_object *j_err = api_response_new("set_wireguard_vpn_response");
-        api_response_set_error(j_err, 3001, "Failed to open network config");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        vpn_send_error(transport, "set_wireguard_vpn_response", 3001, "Failed to open network config");
         return;
     }
 
@@ -665,10 +561,7 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
     uci_close_package(ctx, pkg);
 
     if (rc != 0) {
-        json_object *j_err = api_response_new("set_wireguard_vpn_response");
-        api_response_set_error(j_err, 3000, "Failed to update wireguard config");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        vpn_send_error(transport, "set_wireguard_vpn_response", 3000, "Failed to update wireguard config");
         return;
     }
 
@@ -694,46 +587,9 @@ void handle_set_wireguard_vpn_request(json_object *j_req, api_transport_context_
 
 void handle_get_wireguard_vpn_status_request(json_object *j_req, api_transport_context_t *transport) {
     (void)j_req;
-
-    json_object *j_resp = api_response_new("get_wireguard_vpn_status_response");
-    json_object *j_data = api_response_get_data(j_resp);
-    char *out = NULL;
-    int exit_code = 0;
-
-    int rc = run_command_capture("wg show 2>&1; echo '---ROUTES---'; ip route show dev " WG_IFACE_NAME " proto static 2>/dev/null", &out, &exit_code);
-    if (rc != 0) {
-        api_response_set_error(j_resp, 3000, "Failed to execute wg show");
-        if (j_data) {
-            json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
-            json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
-        }
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
-        free(out);
-        return;
-    }
-
-    if (exit_code != 0) {
-        api_response_set_error(j_resp, 3000, "wg show returned non-zero exit code");
-        if (j_data) {
-            json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
-            json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
-        }
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
-        free(out);
-        return;
-    }
-
-    api_response_set_success(j_resp, "OK");
-    if (j_data) {
-        json_object_object_add(j_data, "exit_code", json_object_new_int(exit_code));
-        json_object_object_add(j_data, "output", json_object_new_string(out ? out : ""));
-    }
-    send_json_response(transport, j_resp);
-    json_object_put(j_resp);
-
-    free(out);
+    vpn_handle_status_cmd(transport, "get_wireguard_vpn_status_response",
+                          "wg show 2>&1; echo '---ROUTES---'; ip route show dev " WG_IFACE_NAME " proto static 2>/dev/null",
+                          "wg show");
 }
 
 /* ------------------------------------------------------------------ */
@@ -752,9 +608,8 @@ void handle_generate_wireguard_keys_request(json_object *j_req, api_transport_co
     int privkey_exit = 0;
     int rc = run_command_capture("wg genkey 2>/dev/null", &privkey_out, &privkey_exit);
     if (rc != 0 || privkey_exit != 0 || !privkey_out || privkey_out[0] == '\0') {
-        api_response_set_error(j_resp, 3000, "Failed to generate WireGuard private key (is wireguard-tools installed?)");
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
+        vpn_send_resp_error(transport, j_resp, 3000,
+                            "Failed to generate WireGuard private key (is wireguard-tools installed?)");
         free(privkey_out);
         return;
     }
@@ -770,9 +625,7 @@ void handle_generate_wireguard_keys_request(json_object *j_req, api_transport_co
     int pubkey_exit = 0;
     rc = run_command_capture(pubkey_cmd, &pubkey_out, &pubkey_exit);
     if (rc != 0 || pubkey_exit != 0 || !pubkey_out || pubkey_out[0] == '\0') {
-        api_response_set_error(j_resp, 3000, "Failed to derive WireGuard public key");
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
+        vpn_send_resp_error(transport, j_resp, 3000, "Failed to derive WireGuard public key");
         free(privkey_out);
         free(pubkey_out);
         return;
@@ -784,9 +637,7 @@ void handle_generate_wireguard_keys_request(json_object *j_req, api_transport_co
     /* Step 3: Write private key directly to UCI — never leaves the device */
     struct uci_context *ctx = uci_alloc_context();
     if (!ctx) {
-        api_response_set_error(j_resp, 3000, "Failed to allocate UCI context");
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
+        vpn_send_resp_error(transport, j_resp, 3000, "Failed to allocate UCI context");
         free(privkey_out);
         free(pubkey_out);
         return;
@@ -832,9 +683,7 @@ void handle_generate_wireguard_keys_request(json_object *j_req, api_transport_co
     free(privkey_out);
 
     if (uci_rc != 0) {
-        api_response_set_error(j_resp, 3000, "Failed to write private key to UCI config");
-        send_json_response(transport, j_resp);
-        json_object_put(j_resp);
+        vpn_send_resp_error(transport, j_resp, 3000, "Failed to write private key to UCI config");
         free(pubkey_out);
         return;
     }
@@ -956,28 +805,59 @@ void handle_get_vpn_routes_request(json_object *j_req, api_transport_context_t *
     free(out);
 }
 
-void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *transport)
+static int vpn_extract_data_and_iface(json_object *j_req, api_transport_context_t *transport,
+                                      const char *resp_type, json_object **out_data,
+                                      const char **out_iface)
 {
     json_object *j_data_in = json_object_object_get(j_req, "data");
     if (!j_data_in || !json_object_is_type(j_data_in, json_type_object)) {
-        json_object *j_err = api_response_new("set_vpn_routes_response");
-        api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
-        return;
+        vpn_send_error(transport, resp_type, 1000, "Missing or invalid 'data' object");
+        return -1;
     }
 
-    /* Extract interface (default "wg0") */
     json_object *j_iface = json_object_object_get(j_data_in, "interface");
     const char *iface = (j_iface && json_object_is_type(j_iface, json_type_string))
                         ? json_object_get_string(j_iface) : WG_IFACE_NAME;
     if (!is_valid_iface_name(iface)) {
-        json_object *j_err = api_response_new("set_vpn_routes_response");
-        api_response_set_error(j_err, 1000, "Invalid interface name");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
-        return;
+        vpn_send_error(transport, resp_type, 1000, "Invalid interface name");
+        return -1;
     }
+
+    *out_data = j_data_in;
+    *out_iface = iface;
+    return 0;
+}
+
+static bool vpn_extract_route_dest(json_object *route_obj, bool append_cidr32,
+                                   char *dest, size_t dest_sz)
+{
+    const char *raw_dest = NULL;
+    if (!route_obj)
+        return false;
+    if (json_object_is_type(route_obj, json_type_string)) {
+        raw_dest = json_object_get_string(route_obj);
+    } else if (json_object_is_type(route_obj, json_type_object)) {
+        json_object *j_dest = json_object_object_get(route_obj, "destination");
+        if (j_dest && json_object_is_type(j_dest, json_type_string))
+            raw_dest = json_object_get_string(j_dest);
+    }
+    if (!raw_dest || raw_dest[0] == '\0')
+        return false;
+
+    if (append_cidr32 && !strchr(raw_dest, '/')) {
+        snprintf(dest, dest_sz, "%s/32", raw_dest);
+    } else {
+        snprintf(dest, dest_sz, "%s", raw_dest);
+    }
+    return is_valid_route_destination(dest) != 0;
+}
+
+void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *transport)
+{
+    json_object *j_data_in = NULL;
+    const char *iface = NULL;
+    if (vpn_extract_data_and_iface(j_req, transport, "set_vpn_routes_response", &j_data_in, &iface) != 0)
+        return;
 
     /* Extract mode: "selective" or "full_tunnel" */
     json_object *j_mode = json_object_object_get(j_data_in, "mode");
@@ -1004,21 +884,10 @@ void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *
         if (j_exclude && json_object_is_type(j_exclude, json_type_array)) {
             int n = (int)json_object_array_length(j_exclude);
             for (int i = 0; i < n; i++) {
-                json_object *item = json_object_array_get_idx(j_exclude, i);
-                if (!item) continue;
-                const char *excl_ip = json_object_get_string(item);
-                if (!excl_ip || excl_ip[0] == '\0') continue;
-
-                /* Validate — must be IP/CIDR only */
                 char excl_dest[128];
-                /* If no CIDR suffix, append /32 */
-                if (!strchr(excl_ip, '/')) {
-                    snprintf(excl_dest, sizeof(excl_dest), "%s/32", excl_ip);
-                } else {
-                    snprintf(excl_dest, sizeof(excl_dest), "%s", excl_ip);
-                }
-
-                if (!is_valid_route_destination(excl_dest)) continue;
+                if (!vpn_extract_route_dest(json_object_array_get_idx(j_exclude, i),
+                                            true, excl_dest, sizeof(excl_dest)))
+                    continue;
 
                 /* Get current default gateway to route excluded IPs via original path */
                 char *gw_out = NULL;
@@ -1026,82 +895,44 @@ void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *
                 run_command_capture("ip route show default 2>/dev/null | head -1 | awk '{for(i=1;i<=NF;i++) if($i==\"via\") print $(i+1)}'", &gw_out, &gw_exit);
                 if (!gw_out || gw_out[0] == '\0') {
                     free(gw_out);
-                    json_object *j_err = api_response_new("set_vpn_routes_response");
-                    api_response_set_error(j_err, 4000,
+                    vpn_send_error(transport, "set_vpn_routes_response", 4000,
                         "Cannot detect default gateway; exclude_ips would cause routing loop. "
                         "Ensure a default route exists before enabling full tunnel mode.");
-                    send_json_response(transport, j_err);
-                    json_object_put(j_err);
                     return;
                 }
-                if (gw_out[0] != '\0') {
-                    /* Trim trailing newline */
-                    char *nl = strchr(gw_out, '\n');
-                    if (nl) *nl = '\0';
+                char *nl = strchr(gw_out, '\n');
+                if (nl) *nl = '\0';
 
-                    snprintf(cmd, sizeof(cmd), "ip route add %s via %s proto static 2>&1",
-                             excl_dest, gw_out);
-                    run_command_capture(cmd, &cmd_out, &cmd_exit);
-                    free(cmd_out); cmd_out = NULL;
-                }
+                snprintf(cmd, sizeof(cmd), "ip route add %s via %s proto static 2>&1",
+                         excl_dest, gw_out);
+                run_command_capture(cmd, &cmd_out, &cmd_exit);
+                free(cmd_out); cmd_out = NULL;
                 free(gw_out);
             }
         }
 
         /* Add the two halves that cover all IPv4 */
-        snprintf(cmd, sizeof(cmd), "ip route add 0.0.0.0/1 dev %s proto static 2>&1", iface);
-        run_command_capture(cmd, &cmd_out, &cmd_exit);
-        free(cmd_out); cmd_out = NULL;
-        if (cmd_exit == 0) added++; else failed++;
-
-        snprintf(cmd, sizeof(cmd), "ip route add 128.0.0.0/1 dev %s proto static 2>&1", iface);
-        run_command_capture(cmd, &cmd_out, &cmd_exit);
-        free(cmd_out); cmd_out = NULL;
-        if (cmd_exit == 0) added++; else failed++;
-
+        static const char *full_halves[] = { "0.0.0.0/1", "128.0.0.0/1" };
+        for (size_t h = 0; h < 2; h++) {
+            snprintf(cmd, sizeof(cmd), "ip route add %s dev %s proto static 2>&1", full_halves[h], iface);
+            run_command_capture(cmd, &cmd_out, &cmd_exit);
+            free(cmd_out); cmd_out = NULL;
+            if (cmd_exit == 0) added++; else failed++;
+        }
     } else {
         /* Selective mode: add each route individually */
         json_object *j_routes = json_object_object_get(j_data_in, "routes");
         if (!j_routes || !json_object_is_type(j_routes, json_type_array)) {
-            json_object *j_err = api_response_new("set_vpn_routes_response");
-            api_response_set_error(j_err, 1000, "Missing or invalid 'routes' array in selective mode");
-            send_json_response(transport, j_err);
-            json_object_put(j_err);
+            vpn_send_error(transport, "set_vpn_routes_response", 1000,
+                           "Missing or invalid 'routes' array in selective mode");
             return;
         }
 
         int n = (int)json_object_array_length(j_routes);
         for (int i = 0; i < n; i++) {
-            json_object *route_obj = json_object_array_get_idx(j_routes, i);
-            if (!route_obj) continue;
-
-            const char *raw_dest = NULL;
-
-            /* Accept both plain strings ["1.2.3.0/24"] and objects [{"destination":"1.2.3.0/24"}] */
-            if (json_object_is_type(route_obj, json_type_string)) {
-                raw_dest = json_object_get_string(route_obj);
-            } else if (json_object_is_type(route_obj, json_type_object)) {
-                json_object *j_dest = json_object_object_get(route_obj, "destination");
-                if (j_dest && json_object_is_type(j_dest, json_type_string)) {
-                    raw_dest = json_object_get_string(j_dest);
-                }
-            }
-
-            if (!raw_dest || raw_dest[0] == '\0') {
-                failed++;
-                continue;
-            }
-
             char dest[128];
-            /* If no CIDR suffix, append /32 */
-            if (!strchr(raw_dest, '/')) {
-                snprintf(dest, sizeof(dest), "%s/32", raw_dest);
-            } else {
-                strncpy(dest, raw_dest, sizeof(dest) - 1);
-                dest[sizeof(dest) - 1] = '\0';
-            }
-
-            if (!is_valid_route_destination(dest)) {
+            if (!vpn_extract_route_dest(json_object_array_get_idx(j_routes, i),
+                                        true, dest, sizeof(dest))) {
                 failed++;
                 continue;
             }
@@ -1137,25 +968,10 @@ void handle_set_vpn_routes_request(json_object *j_req, api_transport_context_t *
 
 void handle_delete_vpn_routes_request(json_object *j_req, api_transport_context_t *transport)
 {
-    json_object *j_data_in = json_object_object_get(j_req, "data");
-    if (!j_data_in || !json_object_is_type(j_data_in, json_type_object)) {
-        json_object *j_err = api_response_new("delete_vpn_routes_response");
-        api_response_set_error(j_err, 1000, "Missing or invalid 'data' object");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+    json_object *j_data_in = NULL;
+    const char *iface = NULL;
+    if (vpn_extract_data_and_iface(j_req, transport, "delete_vpn_routes_response", &j_data_in, &iface) != 0)
         return;
-    }
-
-    json_object *j_iface = json_object_object_get(j_data_in, "interface");
-    const char *iface = (j_iface && json_object_is_type(j_iface, json_type_string))
-                        ? json_object_get_string(j_iface) : WG_IFACE_NAME;
-    if (!is_valid_iface_name(iface)) {
-        json_object *j_err = api_response_new("delete_vpn_routes_response");
-        api_response_set_error(j_err, 1000, "Invalid interface name");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
-        return;
-    }
 
     /* Check if flush_all is requested */
     json_object *j_flush = json_object_object_get(j_data_in, "flush_all");
@@ -1179,28 +995,16 @@ void handle_delete_vpn_routes_request(json_object *j_req, api_transport_context_
     } else {
         json_object *j_routes = json_object_object_get(j_data_in, "routes");
         if (!j_routes || !json_object_is_type(j_routes, json_type_array)) {
-            json_object *j_err = api_response_new("delete_vpn_routes_response");
-            api_response_set_error(j_err, 1000, "Missing 'routes' array or 'flush_all' flag");
-            send_json_response(transport, j_err);
-            json_object_put(j_err);
+            vpn_send_error(transport, "delete_vpn_routes_response", 1000,
+                           "Missing 'routes' array or 'flush_all' flag");
             return;
         }
 
         int n = (int)json_object_array_length(j_routes);
         for (int i = 0; i < n; i++) {
-            json_object *item = json_object_array_get_idx(j_routes, i);
-            const char *dest = NULL;
-
-            if (json_object_is_type(item, json_type_string)) {
-                dest = json_object_get_string(item);
-            } else if (json_object_is_type(item, json_type_object)) {
-                json_object *j_dest = json_object_object_get(item, "destination");
-                if (j_dest && json_object_is_type(j_dest, json_type_string)) {
-                    dest = json_object_get_string(j_dest);
-                }
-            }
-
-            if (!dest || !is_valid_route_destination(dest)) {
+            char dest[128];
+            if (!vpn_extract_route_dest(json_object_array_get_idx(j_routes, i),
+                                        false, dest, sizeof(dest))) {
                 failed++;
                 continue;
             }

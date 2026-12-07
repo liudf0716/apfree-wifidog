@@ -804,26 +804,35 @@ test_portal_ticket_and_security_gates(void)
 		free(wrong_dev);
 	}
 
-	/* Store eviction at portal_ticket_store_max == 16 (head of s_store evicted on overflow) */
+	/* Store eviction at portal_ticket_store_max == 16 (FIFO: oldest ticket evicted on overflow) */
 	portal_ticket_cleanup();
 	portal_ticket_init();
-	char *t_head_before_overflow = NULL;
+	char *t_oldest = NULL;
+	char *t_prev_newest = NULL;
 	for (int i = 0; i < 16; i++) {
 		char mac[24], ip[32];
 		snprintf(mac, sizeof(mac), "aa:bb:cc:22:00:%02x", i);
 		snprintf(ip, sizeof(ip), "192.168.1.%d", 100 + i);
-		free(t_head_before_overflow);
-		t_head_before_overflow = portal_ticket_issue("DEV-CONTRACT-01", "gw0", mac, ip);
+		char *issued = portal_ticket_issue("DEV-CONTRACT-01", "gw0", mac, ip);
+		if (i == 0) {
+			t_oldest = issued;
+		} else {
+			free(t_prev_newest);
+			t_prev_newest = issued;
+		}
 	}
 	char *newest = portal_ticket_issue("DEV-CONTRACT-01", "gw0", "aa:bb:cc:22:00:ff", "192.168.1.200");
-	if (t_head_before_overflow && newest) {
+	if (t_oldest && t_prev_newest && newest) {
 		portal_ticket_payload_t p_ev;
-		EXPECT_EQ_INT(portal_ticket_verify(t_head_before_overflow, &p_ev), -1,
-			      "store head ticket evicted when PortalTicketStoreMax (16) exceeded");
+		EXPECT_EQ_INT(portal_ticket_verify(t_oldest, &p_ev), -1,
+			      "oldest ticket evicted (FIFO) when PortalTicketStoreMax (16) exceeded");
+		EXPECT_EQ_INT(portal_ticket_verify(t_prev_newest, &p_ev), 0,
+			      "previous newest ticket remains valid under FIFO eviction");
 		EXPECT_EQ_INT(portal_ticket_verify(newest, &p_ev), 0,
 			      "newest ticket remains valid in store");
 	}
-	free(t_head_before_overflow);
+	free(t_oldest);
+	free(t_prev_newest);
 	free(newest);
 
 	/* handle_auth_request with portal_ticket_required == 1 */

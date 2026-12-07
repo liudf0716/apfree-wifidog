@@ -239,51 +239,48 @@ static size_t aw_bpf_collect_l7_protocols_from_payload(json_object *payload, str
     return stored_count;
 }
 
-static size_t aw_bpf_fetch_l7_protocols(struct aw_bpf_l7_proto *protocols, size_t max_protocols)
+static void aw_bpf_add_traffic_stats_fields(struct json_object *jobj, struct traffic_stats *stats)
 {
-    char *out = NULL;
-    int exit_code = 0;
+    struct json_object *incoming = json_object_new_object();
+    struct json_object *outgoing = json_object_new_object();
 
-    if (run_command_capture("aw-bpfctl l7 json 2>&1", &out, &exit_code) != 0) {
-        free(out);
-        return 0;
-    }
+    json_object_object_add(incoming, "total_bytes", json_object_new_int64(stats->incoming.total_bytes));
+    json_object_object_add(incoming, "total_packets", json_object_new_int64(stats->incoming.total_packets));
+    json_object_object_add(incoming, "rate", json_object_new_int(calc_rate_estimator(stats, true)));
+    json_object_object_add(incoming, "incoming_rate_limit", json_object_new_uint64(stats->incoming_rate_limit.bps));
+    json_object_object_add(jobj, "incoming", incoming);
 
-    if (!out || !*out) {
-        free(out);
-        return 0;
-    }
-
-    json_object *payload = json_tokener_parse(out);
-    free(out);
-    if (!payload) {
-        return 0;
-    }
-
-    size_t count = aw_bpf_collect_l7_protocols_from_payload(payload, protocols, max_protocols);
-    json_object_put(payload);
-    return count;
+    json_object_object_add(outgoing, "total_bytes", json_object_new_int64(stats->outgoing.total_bytes));
+    json_object_object_add(outgoing, "total_packets", json_object_new_int64(stats->outgoing.total_packets));
+    json_object_object_add(outgoing, "rate", json_object_new_int(calc_rate_estimator(stats, false)));
+    json_object_object_add(outgoing, "outgoing_rate_limit", json_object_new_uint64(stats->outgoing_rate_limit.bps));
+    json_object_object_add(jobj, "outgoing", outgoing);
 }
 
 static json_object *aw_bpf_fetch_l7_json_payload(void)
 {
     char *out = NULL;
     int exit_code = 0;
-    json_object *payload = NULL;
 
-    if (run_command_capture("aw-bpfctl l7 json 2>&1", &out, &exit_code) != 0) {
+    if (run_command_capture("aw-bpfctl l7 json 2>&1", &out, &exit_code) != 0 || !out || !*out) {
         free(out);
         return NULL;
     }
 
-    if (!out || !*out) {
-        free(out);
-        return NULL;
-    }
-
-    payload = json_tokener_parse(out);
+    json_object *payload = json_tokener_parse(out);
     free(out);
     return payload;
+}
+
+static size_t aw_bpf_fetch_l7_protocols(struct aw_bpf_l7_proto *protocols, size_t max_protocols)
+{
+    json_object *payload = aw_bpf_fetch_l7_json_payload();
+    if (!payload)
+        return 0;
+
+    size_t count = aw_bpf_collect_l7_protocols_from_payload(payload, protocols, max_protocols);
+    json_object_put(payload);
+    return count;
 }
 
 static const struct aw_bpf_l7_proto *aw_bpf_find_l7_proto_by_sid(const struct aw_bpf_l7_proto *protocols, size_t protocol_count, __u32 sid)
@@ -536,66 +533,17 @@ static bool aw_bpf_delete_all_entries(int map_fd)
     return success;
 }
 
-static struct json_object *aw_bpf_parse_stats_ipv4_json(__be32 ip, struct traffic_stats *stats)
-{
-    char ip_str[INET_ADDRSTRLEN];
-    struct json_object *jobj = json_object_new_object();
-
-    if (inet_ntop(AF_INET, &ip, ip_str, sizeof(ip_str)) == NULL) {
-        json_object_put(jobj);
-        return NULL;
-    }
-
-    json_object_object_add(jobj, "ip", json_object_new_string(ip_str));
-
-    struct json_object *incoming = json_object_new_object();
-    struct json_object *outgoing = json_object_new_object();
-
-    json_object_object_add(incoming, "total_bytes", json_object_new_int64(stats->incoming.total_bytes));
-    json_object_object_add(incoming, "total_packets", json_object_new_int64(stats->incoming.total_packets));
-    json_object_object_add(incoming, "rate", json_object_new_int(calc_rate_estimator(stats, true)));
-    json_object_object_add(incoming, "incoming_rate_limit", json_object_new_uint64(stats->incoming_rate_limit.bps));
-    json_object_object_add(jobj, "incoming", incoming);
-
-    json_object_object_add(outgoing, "total_bytes", json_object_new_int64(stats->outgoing.total_bytes));
-    json_object_object_add(outgoing, "total_packets", json_object_new_int64(stats->outgoing.total_packets));
-    json_object_object_add(outgoing, "rate", json_object_new_int(calc_rate_estimator(stats, false)));
-    json_object_object_add(outgoing, "outgoing_rate_limit", json_object_new_uint64(stats->outgoing_rate_limit.bps));
-    json_object_object_add(jobj, "outgoing", outgoing);
-
-    return jobj;
-}
-
-static struct json_object *aw_bpf_parse_stats_ipv6_json(struct in6_addr ip, struct traffic_stats *stats)
+static struct json_object *aw_bpf_parse_stats_ip_json(int af, const void *ip, struct traffic_stats *stats)
 {
     char ip_str[INET6_ADDRSTRLEN];
-    struct json_object *jobj = json_object_new_object();
-
-    if (inet_ntop(AF_INET6, &ip, ip_str, sizeof(ip_str)) == NULL) {
-        json_object_put(jobj);
+    if (inet_ntop(af, ip, ip_str, sizeof(ip_str)) == NULL)
         return NULL;
-    }
 
+    struct json_object *jobj = json_object_new_object();
     json_object_object_add(jobj, "ip", json_object_new_string(ip_str));
-
-    struct json_object *incoming = json_object_new_object();
-    struct json_object *outgoing = json_object_new_object();
-
-    json_object_object_add(incoming, "total_bytes", json_object_new_int64(stats->incoming.total_bytes));
-    json_object_object_add(incoming, "total_packets", json_object_new_int64(stats->incoming.total_packets));
-    json_object_object_add(incoming, "rate", json_object_new_int(calc_rate_estimator(stats, true)));
-    json_object_object_add(incoming, "incoming_rate_limit", json_object_new_uint64(stats->incoming_rate_limit.bps));
-    json_object_object_add(jobj, "incoming", incoming);
-
-    json_object_object_add(outgoing, "total_bytes", json_object_new_int64(stats->outgoing.total_bytes));
-    json_object_object_add(outgoing, "total_packets", json_object_new_int64(stats->outgoing.total_packets));
-    json_object_object_add(outgoing, "rate", json_object_new_int(calc_rate_estimator(stats, false)));
-    json_object_object_add(outgoing, "outgoing_rate_limit", json_object_new_uint64(stats->outgoing_rate_limit.bps));
-    json_object_object_add(jobj, "outgoing", outgoing);
-
+    aw_bpf_add_traffic_stats_fields(jobj, stats);
     return jobj;
 }
-
 
 static struct json_object *aw_bpf_parse_stats_sid_json(__u32 sid, struct traffic_stats *stats,
                                                        const struct aw_bpf_l7_proto *protocols, size_t protocol_count,
@@ -617,27 +565,8 @@ static struct json_object *aw_bpf_parse_stats_sid_json(__u32 sid, struct traffic
         json_object_object_add(jobj, "domain", json_object_new_string("unknown"));
     }
 
-    struct json_object *incoming = json_object_new_object();
-    struct json_object *outgoing = json_object_new_object();
-
-    json_object_object_add(incoming, "total_bytes", json_object_new_int64(stats->incoming.total_bytes));
-    json_object_object_add(incoming, "total_packets", json_object_new_int64(stats->incoming.total_packets));
-    json_object_object_add(incoming, "rate", json_object_new_int(calc_rate_estimator(stats, true)));
-    json_object_object_add(incoming, "incoming_rate_limit", json_object_new_uint64(stats->incoming_rate_limit.bps));
-    json_object_object_add(jobj, "incoming", incoming);
-
-    json_object_object_add(outgoing, "total_bytes", json_object_new_int64(stats->outgoing.total_bytes));
-    json_object_object_add(outgoing, "total_packets", json_object_new_int64(stats->outgoing.total_packets));
-    json_object_object_add(outgoing, "rate", json_object_new_int(calc_rate_estimator(stats, false)));
-    json_object_object_add(outgoing, "outgoing_rate_limit", json_object_new_uint64(stats->outgoing_rate_limit.bps));
-    json_object_object_add(jobj, "outgoing", outgoing);
-
+    aw_bpf_add_traffic_stats_fields(jobj, stats);
     return jobj;
-}
-
-static struct json_object *aw_bpf_parse_stats_l7_json(void)
-{
-    return aw_bpf_fetch_l7_json_payload();
 }
 
 /* Validate requested BPF table name */
@@ -706,6 +635,75 @@ static int is_valid_bitrate_long(long long v)
     return 1;
 }
 
+static void bpf_send_error(api_transport_context_t *transport, json_object *j_response,
+                           int code, const char *msg)
+{
+    api_response_set_error(j_response, code, msg);
+    send_json_response(transport, j_response);
+    json_object_put(j_response);
+}
+
+static bool bpf_validate_addr_for_table(const char *table, const char *addr,
+                                        const char *noun, char *err_buf, size_t err_sz)
+{
+    if (strcmp(table, "ipv4") == 0 && !is_valid_ipv4_address(addr)) {
+        snprintf(err_buf, err_sz, "Invalid IPv4 %s", noun);
+        return false;
+    }
+    if (strcmp(table, "ipv6") == 0 && !is_valid_ipv6_address(addr)) {
+        snprintf(err_buf, err_sz, "Invalid IPv6 %s", noun);
+        return false;
+    }
+    if (strcmp(table, "mac") == 0 && !is_valid_mac_address(addr)) {
+        snprintf(err_buf, err_sz, "Invalid MAC %s", noun);
+        return false;
+    }
+    return true;
+}
+
+static size_t aw_bpf_table_key_size(const char *table)
+{
+    if (strcmp(table, "ipv4") == 0 || strcmp(table, "sid") == 0)
+        return sizeof(__be32);
+    if (strcmp(table, "mac") == 0)
+        return sizeof(struct aw_bpf_mac_addr);
+    if (strcmp(table, "ipv6") == 0)
+        return sizeof(struct in6_addr);
+    return 0;
+}
+
+typedef bool (*aw_bpf_iter_cb)(int map_fd, const void *key, void *ctx);
+
+static void aw_bpf_iterate_map(int map_fd, size_t key_size, const char *label,
+                               aw_bpf_iter_cb cb, void *ctx)
+{
+    __u8 cur_key[sizeof(struct in6_addr)] = {0};
+    __u8 next_key[sizeof(struct in6_addr)] = {0};
+    bool have_cur_key = false;
+    int iter_count = 0;
+
+    if (key_size == 0 || key_size > sizeof(cur_key))
+        return;
+
+    debug(LOG_DEBUG, "[BPF_DEBUG] %s traversal start, map_fd=%d", label, map_fd);
+    while (bpf_map_get_next_key(map_fd, have_cur_key ? cur_key : NULL, next_key) == 0) {
+        iter_count++;
+        if (have_cur_key && memcmp(cur_key, next_key, key_size) == 0) {
+            debug(LOG_WARNING, "[BPF_DEBUG] %s traversal cycle detected, breaking", label);
+            break;
+        }
+        if (iter_count > AW_BPF_MAX_ITER_ENTRIES) {
+            debug(LOG_WARNING, "[BPF_DEBUG] %s traversal reached max limit, breaking", label);
+            break;
+        }
+        if (!cb(map_fd, next_key, ctx))
+            break;
+        memcpy(cur_key, next_key, key_size);
+        have_cur_key = true;
+    }
+    debug(LOG_DEBUG, "[BPF_DEBUG] %s traversal done, total=%d", label, iter_count);
+}
+
 void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transport)
 {
     json_object *j_table = json_object_object_get(j_req, "table");
@@ -714,49 +712,26 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
     json_object *j_response = api_response_new("bpf_add_response");
 
     if (!j_table || !j_addr) {
-        api_response_set_error(j_response, 1000, "Missing 'table' or 'address' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1000, "Missing 'table' or 'address' parameter");
         return;
     }
 
     const char *table = json_object_get_string(j_table);
     if (!is_valid_bpf_table(table)) {
-        api_response_set_error(j_response, 1002, "Invalid 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid 'table' parameter");
         return;
     }
-       
+
     const char *addr = json_object_get_string(j_addr);
-    if (strcmp(table, "ipv4") == 0) {
-        if (!is_valid_ipv4_address(addr)) {
-            api_response_set_error(j_response, 1002, "Invalid IPv4 address");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
-    } else if (strcmp(table, "ipv6") == 0) {
-        if (!is_valid_ipv6_address(addr)) {
-            api_response_set_error(j_response, 1002, "Invalid IPv6 address");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
-    } else if (strcmp(table, "mac") == 0) {
-        if (!is_valid_mac_address(addr)) {
-            api_response_set_error(j_response, 1002, "Invalid MAC address");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
+    char err_buf[64];
+    if (!bpf_validate_addr_for_table(table, addr, "address", err_buf, sizeof(err_buf))) {
+        bpf_send_error(transport, j_response, 1002, err_buf);
+        return;
     }
 
     int map_fd = aw_bpf_open_map(table);
     if (map_fd < 0) {
-        api_response_set_error(j_response, 3001, "Failed to open BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to open BPF map");
         return;
     }
 
@@ -768,9 +743,7 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
 
     if (!aw_bpf_parse_key(table, addr, &key_storage)) {
         close(map_fd);
-        api_response_set_error(j_response, 1002, "Invalid address parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid address parameter");
         return;
     }
 
@@ -785,9 +758,8 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
             long long new_up_ll = json_object_get_int64(j_uprate_exist);
             if (!is_valid_bitrate_long(new_down_ll) || !is_valid_bitrate_long(new_up_ll)) {
                 close(map_fd);
-                api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
-                send_json_response(transport, j_response);
-                json_object_put(j_response);
+                bpf_send_error(transport, j_response, 1002,
+                               "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
                 return;
             }
             uint64_t new_downrate = (uint64_t)new_down_ll;
@@ -825,9 +797,8 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
         long long up_ll = json_object_get_int64(j_uprate);
         if (!is_valid_bitrate_long(down_ll) || !is_valid_bitrate_long(up_ll)) {
             close(map_fd);
-            api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            bpf_send_error(transport, j_response, 1002,
+                           "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
             return;
         }
         downrate = (uint64_t)down_ll;
@@ -843,9 +814,7 @@ void handle_bpf_add_request(json_object *j_req, api_transport_context_t *transpo
 
     if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, downrate, uprate, true) < 0) {
         close(map_fd);
-        api_response_set_error(j_response, 3001, "Failed to update BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to update BPF map");
         return;
     }
 
@@ -868,48 +837,25 @@ void handle_bpf_del_request(json_object *j_req, api_transport_context_t *transpo
     json_object *j_data = api_response_get_data(j_response);
 
     if (!j_table || !j_addr) {
-        api_response_set_error(j_response, 1000, "Missing 'table' or 'address' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1000, "Missing 'table' or 'address' parameter");
         return;
     }
 
     const char *table = json_object_get_string(j_table);
     if (!is_valid_bpf_table(table)) {
-        api_response_set_error(j_response, 1002, "Invalid 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid 'table' parameter");
         return;
     }
     const char *addr = json_object_get_string(j_addr);
-    if (strcmp(table, "ipv4") == 0) {
-        if (!is_valid_ipv4_address(addr)) {
-            api_response_set_error(j_response, 1002, "Invalid IPv4 address");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
-    } else if (strcmp(table, "ipv6") == 0) {
-        if (!is_valid_ipv6_address(addr)) {
-            api_response_set_error(j_response, 1002, "Invalid IPv6 address");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
-    } else if (strcmp(table, "mac") == 0) {
-        if (!is_valid_mac_address(addr)) {
-            api_response_set_error(j_response, 1002, "Invalid MAC address");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
+    char err_buf[64];
+    if (!bpf_validate_addr_for_table(table, addr, "address", err_buf, sizeof(err_buf))) {
+        bpf_send_error(transport, j_response, 1002, err_buf);
+        return;
     }
 
     int map_fd = aw_bpf_open_map(table);
     if (map_fd < 0) {
-        api_response_set_error(j_response, 3001, "Failed to open BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to open BPF map");
         return;
     }
 
@@ -921,17 +867,13 @@ void handle_bpf_del_request(json_object *j_req, api_transport_context_t *transpo
 
     if (!aw_bpf_parse_key(table, addr, &key_storage)) {
         close(map_fd);
-        api_response_set_error(j_response, 1002, "Invalid address parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid address parameter");
         return;
     }
 
     if (bpf_map_delete_elem(map_fd, &key_storage) < 0) {
         close(map_fd);
-        api_response_set_error(j_response, 3001, "Failed to delete BPF entry");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to delete BPF entry");
         return;
     }
 
@@ -952,34 +894,26 @@ void handle_bpf_flush_request(json_object *j_req, api_transport_context_t *trans
     json_object *j_data = api_response_get_data(j_response);
 
     if (!j_table) {
-        api_response_set_error(j_response, 1000, "Missing 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1000, "Missing 'table' parameter");
         return;
     }
 
     const char *table = json_object_get_string(j_table);
     if (!is_valid_bpf_table(table)) {
-        api_response_set_error(j_response, 1002, "Invalid 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid 'table' parameter");
         return;
     }
 
     int map_fd = aw_bpf_open_map(table);
     if (map_fd < 0) {
-        api_response_set_error(j_response, 3001, "Failed to open BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to open BPF map");
         return;
     }
 
     bool success = aw_bpf_delete_all_entries(map_fd);
     close(map_fd);
     if (!success) {
-        api_response_set_error(j_response, 3001, "Failed to flush BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to flush BPF map");
         return;
     }
 
@@ -992,6 +926,47 @@ void handle_bpf_flush_request(json_object *j_req, api_transport_context_t *trans
     json_object_put(j_response);
 }
 
+struct bpf_json_iter_ctx {
+    const char *table;
+    struct json_object *jentries;
+    const struct aw_bpf_l7_proto *l7_protocols;
+    size_t l7_protocol_count;
+    const struct aw_bpf_domain_list *domain_list;
+};
+
+static bool bpf_json_iter_cb(int map_fd, const void *key, void *vctx)
+{
+    struct bpf_json_iter_ctx *ctx = (struct bpf_json_iter_ctx *)vctx;
+    struct traffic_stats stats = {0};
+
+    if (aw_bpf_lookup_stats_agg_percpu(map_fd, key, &stats) != 0)
+        return true;
+
+    struct json_object *jentry = NULL;
+    if (strcmp(ctx->table, "ipv4") == 0) {
+        jentry = aw_bpf_parse_stats_ip_json(AF_INET, key, &stats);
+    } else if (strcmp(ctx->table, "ipv6") == 0) {
+        jentry = aw_bpf_parse_stats_ip_json(AF_INET6, key, &stats);
+    } else if (strcmp(ctx->table, "mac") == 0) {
+        const struct aw_bpf_mac_addr *mk = (const struct aw_bpf_mac_addr *)key;
+        char mac_buf[18];
+        snprintf(mac_buf, sizeof(mac_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 mk->addr[0], mk->addr[1], mk->addr[2],
+                 mk->addr[3], mk->addr[4], mk->addr[5]);
+        jentry = json_object_new_object();
+        json_object_object_add(jentry, "mac", json_object_new_string(mac_buf));
+        aw_bpf_add_traffic_stats_fields(jentry, &stats);
+    } else if (strcmp(ctx->table, "sid") == 0) {
+        jentry = aw_bpf_parse_stats_sid_json(*(const __u32 *)key, &stats,
+                                             ctx->l7_protocols, ctx->l7_protocol_count,
+                                             ctx->domain_list);
+    }
+
+    if (jentry)
+        json_object_array_add(ctx->jentries, jentry);
+    return true;
+}
+
 void handle_bpf_json_request(json_object *j_req, api_transport_context_t *transport)
 {
     debug(LOG_DEBUG, "[BPF_DEBUG] handle_bpf_json_request entered, table=%s",
@@ -1001,174 +976,51 @@ void handle_bpf_json_request(json_object *j_req, api_transport_context_t *transp
     json_object *j_data = api_response_get_data(j_response);
 
     if (!j_table) {
-        api_response_set_error(j_response, 1000, "Missing 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1000, "Missing 'table' parameter");
         return;
     }
 
     const char *table = json_object_get_string(j_table);
     if (!is_valid_bpf_json_table(table)) {
-        api_response_set_error(j_response, 1002, "Invalid 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid 'table' parameter");
         return;
     }
 
     json_object *payload = NULL;
     if (strcmp(table, "l7") == 0) {
-        payload = aw_bpf_parse_stats_l7_json();
+        payload = aw_bpf_fetch_l7_json_payload();
         if (!payload) {
-            api_response_set_error(j_response, 3001, "Failed to query aw-bpfctl l7 json");
             if (j_data) {
                 json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
                 json_object_object_add(j_data, "output", json_object_new_string(""));
             }
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            bpf_send_error(transport, j_response, 3001, "Failed to query aw-bpfctl l7 json");
             return;
         }
     } else {
         int map_fd = aw_bpf_open_map(table);
         if (map_fd < 0) {
-            api_response_set_error(j_response, 3001, "Failed to open BPF map");
             if (j_data) {
                 json_object_object_add(j_data, "exit_code", json_object_new_int(-1));
                 json_object_object_add(j_data, "output", json_object_new_string(""));
             }
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
+            bpf_send_error(transport, j_response, 3001, "Failed to open BPF map");
             return;
         }
 
         payload = json_object_new_object();
         struct json_object *jentries = json_object_new_array();
+        struct bpf_json_iter_ctx iter_ctx = { .table = table, .jentries = jentries };
+        struct aw_bpf_l7_proto l7_protocols[AW_BPF_PROTO_TRAITS_MAX_SIZE];
+        struct aw_bpf_domain_list domain_list;
 
-        if (strcmp(table, "ipv4") == 0) {
-            __be32 cur_key = 0, next_key = 0;
-            bool have_cur_key = false;
-            struct traffic_stats stats = {0};
-            int ipv4_iter_count = 0;
-
-            debug(LOG_DEBUG, "[BPF_DEBUG] ipv4 traversal start, map_fd=%d", map_fd);
-            while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-                ipv4_iter_count++;
-                if (have_cur_key && cur_key == next_key) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] ipv4 traversal cycle detected, breaking");
-                    break;
-                }
-                if (ipv4_iter_count > AW_BPF_MAX_ITER_ENTRIES) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] ipv4 traversal reached max limit, breaking");
-                    break;
-                }
-                debug(LOG_DEBUG, "[BPF_DEBUG] ipv4 iter %d, key=%u", ipv4_iter_count, ntohl(next_key));
-                if (aw_bpf_lookup_stats_agg_percpu(map_fd, &next_key, &stats) == 0) {
-                    struct json_object *jentry = aw_bpf_parse_stats_ipv4_json(next_key, &stats);
-                    if (jentry)
-                        json_object_array_add(jentries, jentry);
-                }
-                cur_key = next_key;
-                have_cur_key = true;
-            }
-            debug(LOG_DEBUG, "[BPF_DEBUG] ipv4 traversal done, total=%d", ipv4_iter_count);
-        } else if (strcmp(table, "mac") == 0) {
-            struct aw_bpf_mac_addr cur_key = {{0}};
-            struct aw_bpf_mac_addr next_key = {{0}};
-            bool have_cur_key = false;
-            struct traffic_stats stats = {0};
-            int mac_iter_count = 0;
-
-            debug(LOG_DEBUG, "[BPF_DEBUG] mac traversal start, map_fd=%d", map_fd);
-            while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-                mac_iter_count++;
-                if (have_cur_key && memcmp(&cur_key, &next_key, sizeof(cur_key)) == 0) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] mac traversal cycle detected, breaking");
-                    break;
-                }
-                if (mac_iter_count > AW_BPF_MAX_ITER_ENTRIES) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] mac traversal reached max limit, breaking");
-                    break;
-                }
-                if (aw_bpf_lookup_stats_agg_percpu(map_fd, &next_key, &stats) == 0) {
-                    char mac_buf[18];
-                    snprintf(mac_buf, sizeof(mac_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                             next_key.addr[0], next_key.addr[1], next_key.addr[2],
-                             next_key.addr[3], next_key.addr[4], next_key.addr[5]);
-                    struct json_object *jobj = json_object_new_object();
-                    json_object_object_add(jobj, "mac", json_object_new_string(mac_buf));
-                    struct json_object *incoming = json_object_new_object();
-                    json_object_object_add(incoming, "total_bytes", json_object_new_int64(stats.incoming.total_bytes));
-                    json_object_object_add(incoming, "total_packets", json_object_new_int64(stats.incoming.total_packets));
-                    json_object_object_add(incoming, "rate", json_object_new_int(calc_rate_estimator(&stats, true)));
-                    json_object_object_add(incoming, "incoming_rate_limit", json_object_new_uint64(stats.incoming_rate_limit.bps));
-                    json_object_object_add(jobj, "incoming", incoming);
-                    struct json_object *outgoing = json_object_new_object();
-                    json_object_object_add(outgoing, "total_bytes", json_object_new_int64(stats.outgoing.total_bytes));
-                    json_object_object_add(outgoing, "total_packets", json_object_new_int64(stats.outgoing.total_packets));
-                    json_object_object_add(outgoing, "rate", json_object_new_int(calc_rate_estimator(&stats, false)));
-                    json_object_object_add(outgoing, "outgoing_rate_limit", json_object_new_uint64(stats.outgoing_rate_limit.bps));
-                    json_object_object_add(jobj, "outgoing", outgoing);
-                    json_object_array_add(jentries, jobj);
-                }
-                memcpy(&cur_key, &next_key, sizeof(cur_key));
-                have_cur_key = true;
-            }
-            debug(LOG_DEBUG, "[BPF_DEBUG] mac traversal done, total=%d", mac_iter_count);
-        } else if (strcmp(table, "sid") == 0) {
-            struct aw_bpf_l7_proto l7_protocols[AW_BPF_PROTO_TRAITS_MAX_SIZE];
-            size_t l7_protocol_count = aw_bpf_fetch_l7_protocols(l7_protocols, AW_BPF_PROTO_TRAITS_MAX_SIZE);
-            struct aw_bpf_domain_list domain_list;
-            bool have_domains = aw_bpf_fetch_domains(&domain_list);
-            __u32 cur_key = 0, next_key = 0;
-            bool have_cur_key = false;
-            struct traffic_stats stats = {0};
-
-            int sid_iter_count = 0;
-            while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-                sid_iter_count++;
-                if (have_cur_key && cur_key == next_key) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] sid traversal cycle detected, breaking");
-                    break;
-                }
-                if (sid_iter_count > AW_BPF_MAX_ITER_ENTRIES) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] sid traversal reached max limit, breaking");
-                    break;
-                }
-                if (aw_bpf_lookup_stats_agg_percpu(map_fd, &next_key, &stats) == 0) {
-                    struct json_object *jentry = aw_bpf_parse_stats_sid_json(next_key, &stats,
-                                                                             l7_protocols, l7_protocol_count,
-                                                                             have_domains ? &domain_list : NULL);
-                    if (jentry)
-                        json_object_array_add(jentries, jentry);
-                }
-                cur_key = next_key;
-                have_cur_key = true;
-            }
-        } else if (strcmp(table, "ipv6") == 0) {
-            struct in6_addr cur_key = {0}, next_key = {0};
-            bool have_cur_key = false;
-            struct traffic_stats stats = {0};
-            int ipv6_iter_count = 0;
-
-            while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-                ipv6_iter_count++;
-                if (have_cur_key && memcmp(&cur_key, &next_key, sizeof(cur_key)) == 0) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] ipv6 traversal cycle detected, breaking");
-                    break;
-                }
-                if (ipv6_iter_count > AW_BPF_MAX_ITER_ENTRIES) {
-                    debug(LOG_WARNING, "[BPF_DEBUG] ipv6 traversal reached max limit, breaking");
-                    break;
-                }
-                if (aw_bpf_lookup_stats_agg_percpu(map_fd, &next_key, &stats) == 0) {
-                    struct json_object *jentry = aw_bpf_parse_stats_ipv6_json(next_key, &stats);
-                    if (jentry)
-                        json_object_array_add(jentries, jentry);
-                }
-                memcpy(&cur_key, &next_key, sizeof(cur_key));
-                have_cur_key = true;
-            }
+        if (strcmp(table, "sid") == 0) {
+            iter_ctx.l7_protocols = l7_protocols;
+            iter_ctx.l7_protocol_count = aw_bpf_fetch_l7_protocols(l7_protocols, AW_BPF_PROTO_TRAITS_MAX_SIZE);
+            iter_ctx.domain_list = aw_bpf_fetch_domains(&domain_list) ? &domain_list : NULL;
         }
+
+        aw_bpf_iterate_map(map_fd, aw_bpf_table_key_size(table), table, bpf_json_iter_cb, &iter_ctx);
 
         json_object_object_add(payload, "status", json_object_new_string("success"));
         json_object_object_add(payload, "type", json_object_new_string(table));
@@ -1206,58 +1058,34 @@ void handle_bpf_update_request(json_object *j_req, api_transport_context_t *tran
     json_object *j_data = api_response_get_data(j_response);
 
     if (!j_table || !j_target || !j_down || !j_up) {
-        api_response_set_error(j_response, 1000, "Missing required parameters: 'table','target','downrate','uprate'");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1000,
+                       "Missing required parameters: 'table','target','downrate','uprate'");
         return;
     }
 
     const char *table = json_object_get_string(j_table);
     if (!is_valid_bpf_table(table)) {
-        api_response_set_error(j_response, 1002, "Invalid 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid 'table' parameter");
         return;
     }
     const char *target = json_object_get_string(j_target);
-
-    if (strcmp(table, "ipv4") == 0) {
-        if (!is_valid_ipv4_address(target)) {
-            api_response_set_error(j_response, 1002, "Invalid IPv4 target");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
-    } else if (strcmp(table, "ipv6") == 0) {
-        if (!is_valid_ipv6_address(target)) {
-            api_response_set_error(j_response, 1002, "Invalid IPv6 target");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
-    } else if (strcmp(table, "mac") == 0) {
-        if (!is_valid_mac_address(target)) {
-            api_response_set_error(j_response, 1002, "Invalid MAC target");
-            send_json_response(transport, j_response);
-            json_object_put(j_response);
-            return;
-        }
+    char err_buf[64];
+    if (!bpf_validate_addr_for_table(table, target, "target", err_buf, sizeof(err_buf))) {
+        bpf_send_error(transport, j_response, 1002, err_buf);
+        return;
     }
 
     long long down = json_object_get_int64(j_down);
     long long up = json_object_get_int64(j_up);
     if (!is_valid_bitrate_long(down) || !is_valid_bitrate_long(up)) {
-        api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002,
+                       "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
         return;
     }
 
     int map_fd = aw_bpf_open_map(table);
     if (map_fd < 0) {
-        api_response_set_error(j_response, 3001, "Failed to open BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to open BPF map");
         return;
     }
 
@@ -1270,17 +1098,13 @@ void handle_bpf_update_request(json_object *j_req, api_transport_context_t *tran
 
     if (!aw_bpf_parse_key(table, target, &key_storage)) {
         close(map_fd);
-        api_response_set_error(j_response, 1002, "Invalid target parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid target parameter");
         return;
     }
 
     if (aw_bpf_update_rate_limits_percpu(map_fd, &key_storage, (uint64_t)down, (uint64_t)up, false) < 0) {
         close(map_fd);
-        api_response_set_error(j_response, 3001, "Failed to update BPF entry");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to update BPF entry");
         return;
     }
 
@@ -1294,6 +1118,22 @@ void handle_bpf_update_request(json_object *j_req, api_transport_context_t *tran
     close(map_fd);
 }
 
+struct bpf_update_all_ctx {
+    uint64_t down;
+    uint64_t up;
+    bool success;
+};
+
+static bool bpf_update_all_iter_cb(int map_fd, const void *key, void *vctx)
+{
+    struct bpf_update_all_ctx *ctx = (struct bpf_update_all_ctx *)vctx;
+    if (aw_bpf_update_rate_limits_percpu(map_fd, key, ctx->down, ctx->up, false) < 0) {
+        ctx->success = false;
+        return false;
+    }
+    return true;
+}
+
 void handle_bpf_update_all_request(json_object *j_req, api_transport_context_t *transport)
 {
     json_object *j_table = json_object_object_get(j_req, "table");
@@ -1303,100 +1143,41 @@ void handle_bpf_update_all_request(json_object *j_req, api_transport_context_t *
     json_object *j_data = api_response_get_data(j_response);
 
     if (!j_table || !j_down || !j_up) {
-        api_response_set_error(j_response, 1000, "Missing required parameters: 'table','downrate','uprate'");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1000,
+                       "Missing required parameters: 'table','downrate','uprate'");
         return;
     }
 
     const char *table = json_object_get_string(j_table);
     if (!is_valid_bpf_table(table)) {
-        api_response_set_error(j_response, 1002, "Invalid 'table' parameter");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002, "Invalid 'table' parameter");
         return;
     }
 
     long long down = json_object_get_int64(j_down);
     long long up = json_object_get_int64(j_up);
     if (!is_valid_bitrate_long(down) || !is_valid_bitrate_long(up)) {
-        api_response_set_error(j_response, 1002, "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 1002,
+                       "Invalid 'downrate' or 'uprate' (must be 1..10_000_000_000)");
         return;
     }
 
     int map_fd = aw_bpf_open_map(table);
     if (map_fd < 0) {
-        api_response_set_error(j_response, 3001, "Failed to open BPF map");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        bpf_send_error(transport, j_response, 3001, "Failed to open BPF map");
         return;
     }
 
-    bool success = true;
-    if (strcmp(table, "ipv4") == 0) {
-        __be32 cur_key = 0, next_key = 0;
-        bool have_cur_key = false;
-        int count = 0;
-
-        while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-            count++;
-            if (have_cur_key && cur_key == next_key)
-                break;
-            if (count > AW_BPF_MAX_ITER_ENTRIES)
-                break;
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint64_t)down, (uint64_t)up, false) < 0) {
-                success = false;
-                break;
-            }
-            cur_key = next_key;
-            have_cur_key = true;
-        }
-    } else if (strcmp(table, "mac") == 0) {
-        struct aw_bpf_mac_addr cur_key = {{0}};
-        struct aw_bpf_mac_addr next_key = {{0}};
-        bool have_cur_key = false;
-        int count = 0;
-
-        while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-            count++;
-            if (have_cur_key && memcmp(&cur_key, &next_key, sizeof(cur_key)) == 0)
-                break;
-            if (count > AW_BPF_MAX_ITER_ENTRIES)
-                break;
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint64_t)down, (uint64_t)up, false) < 0) {
-                success = false;
-                break;
-            }
-            memcpy(&cur_key, &next_key, sizeof(cur_key));
-            have_cur_key = true;
-        }
-    } else {
-        struct in6_addr cur_key = {0}, next_key = {0};
-        bool have_cur_key = false;
-        int count = 0;
-
-        while (bpf_map_get_next_key(map_fd, have_cur_key ? &cur_key : NULL, &next_key) == 0) {
-            count++;
-            if (have_cur_key && memcmp(&cur_key, &next_key, sizeof(cur_key)) == 0)
-                break;
-            if (count > AW_BPF_MAX_ITER_ENTRIES)
-                break;
-            if (aw_bpf_update_rate_limits_percpu(map_fd, &next_key, (uint64_t)down, (uint64_t)up, false) < 0) {
-                success = false;
-                break;
-            }
-            memcpy(&cur_key, &next_key, sizeof(cur_key));
-            have_cur_key = true;
-        }
-    }
+    struct bpf_update_all_ctx iter_ctx = {
+        .down = (uint64_t)down,
+        .up = (uint64_t)up,
+        .success = true
+    };
+    aw_bpf_iterate_map(map_fd, aw_bpf_table_key_size(table), table, bpf_update_all_iter_cb, &iter_ctx);
 
     close(map_fd);
-    if (!success) {
-        api_response_set_error(j_response, 3001, "Failed to update BPF entries");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+    if (!iter_ctx.success) {
+        bpf_send_error(transport, j_response, 3001, "Failed to update BPF entries");
         return;
     }
 

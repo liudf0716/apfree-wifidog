@@ -16,6 +16,21 @@
 static pthread_mutex_t firmware_upgrade_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool firmware_upgrade_in_progress = false;
 
+static void sys_send_error(api_transport_context_t *transport, json_object *j_response,
+                           int code, const char *msg)
+{
+    api_response_set_error(j_response, code, msg);
+    send_json_response(transport, j_response);
+    json_object_put(j_response);
+}
+
+static void sys_clear_upgrade_flag(void)
+{
+    pthread_mutex_lock(&firmware_upgrade_mutex);
+    firmware_upgrade_in_progress = false;
+    pthread_mutex_unlock(&firmware_upgrade_mutex);
+}
+
 static int spawn_detached_argv(char *const argv[])
 {
     pid_t pid;
@@ -216,9 +231,7 @@ void handle_get_firmware_info_request(json_object *j_req, api_transport_context_
     fp = popen("cat /etc/openwrt_release 2>/dev/null", "r");
     if (fp == NULL) {
         debug(LOG_ERR, "Failed to execute firmware info command");
-        api_response_set_error(j_response, 3000, "Failed to execute command");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        sys_send_error(transport, j_response, 3000, "Failed to execute command");
         return;
     }
 
@@ -268,7 +281,6 @@ void handle_get_firmware_info_request(json_object *j_req, api_transport_context_
 void handle_firmware_upgrade_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("firmware_upgrade_response");
     json_object *j_url, *j_force;
-    bool mark_upgrade_in_progress = false;
 
     debug(LOG_INFO, "Firmware upgrade request received");
 
@@ -276,52 +288,31 @@ void handle_firmware_upgrade_request(json_object *j_req, api_transport_context_t
     if (firmware_upgrade_in_progress) {
         pthread_mutex_unlock(&firmware_upgrade_mutex);
         debug(LOG_WARNING, "Firmware upgrade request rejected because an upgrade is already in progress");
-        api_response_set_error(j_response, 1004, "Firmware upgrade is already in progress");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        sys_send_error(transport, j_response, 1004, "Firmware upgrade is already in progress");
         return;
     }
     firmware_upgrade_in_progress = true;
-    mark_upgrade_in_progress = true;
     pthread_mutex_unlock(&firmware_upgrade_mutex);
 
     if (!json_object_object_get_ex(j_req, "url", &j_url)) {
         debug(LOG_ERR, "Missing 'url' field in firmware upgrade request");
-        if (mark_upgrade_in_progress) {
-            pthread_mutex_lock(&firmware_upgrade_mutex);
-            firmware_upgrade_in_progress = false;
-            pthread_mutex_unlock(&firmware_upgrade_mutex);
-        }
-        api_response_set_error(j_response, 1000, "Missing or invalid 'url' field");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        sys_clear_upgrade_flag();
+        sys_send_error(transport, j_response, 1000, "Missing or invalid 'url' field");
         return;
     }
 
     const char *url_str = json_object_get_string(j_url);
     if (!url_str || strlen(url_str) == 0) {
         debug(LOG_ERR, "Invalid URL in firmware upgrade request");
-        if (mark_upgrade_in_progress) {
-            pthread_mutex_lock(&firmware_upgrade_mutex);
-            firmware_upgrade_in_progress = false;
-            pthread_mutex_unlock(&firmware_upgrade_mutex);
-        }
-        api_response_set_error(j_response, 1002, "Missing or invalid 'url' field");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        sys_clear_upgrade_flag();
+        sys_send_error(transport, j_response, 1002, "Missing or invalid 'url' field");
         return;
     }
 
     if (!is_safe_firmware_url(url_str)) {
         debug(LOG_ERR, "Invalid firmware URL in upgrade request: %s", url_str);
-        if (mark_upgrade_in_progress) {
-            pthread_mutex_lock(&firmware_upgrade_mutex);
-            firmware_upgrade_in_progress = false;
-            pthread_mutex_unlock(&firmware_upgrade_mutex);
-        }
-        api_response_set_error(j_response, 1002, "Invalid firmware URL");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        sys_clear_upgrade_flag();
+        sys_send_error(transport, j_response, 1002, "Invalid firmware URL");
         return;
     }
 
@@ -342,9 +333,7 @@ void handle_firmware_upgrade_request(json_object *j_req, api_transport_context_t
     char *argv_normal[] = { "/sbin/sysupgrade", (char *)url_str, NULL };
     if (spawn_detached_argv(force_upgrade ? argv_force : argv_normal) != 0) {
         debug(LOG_ERR, "Failed to execute sysupgrade without a shell");
-        pthread_mutex_lock(&firmware_upgrade_mutex);
-        firmware_upgrade_in_progress = false;
-        pthread_mutex_unlock(&firmware_upgrade_mutex);
+        sys_clear_upgrade_flag();
         return;
     }
 
@@ -363,9 +352,7 @@ void handle_reboot_device_request(json_object *j_req, api_transport_context_t *t
 
     if (spawn_detached_argv(argv) != 0) {
         debug(LOG_ERR, "Failed to execute reboot without a shell");
-        api_response_set_error(j_response, 3000, "Failed to execute reboot command");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        sys_send_error(transport, j_response, 3000, "Failed to execute reboot command");
         return;
     }
 

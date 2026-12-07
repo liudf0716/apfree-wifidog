@@ -155,6 +155,24 @@ target_include_directories(test_review_fixes PRIVATE
 target_link_libraries(test_review_fixes pthread)
 add_test(NAME review_fixes COMMAND test_review_fixes)
 
+add_executable(bench_client_list
+	${CMAKE_SOURCE_DIR}/test/bench_client_list.c
+	util.c
+	debug.c
+	safe.c
+	client_list.c
+)
+target_include_directories(bench_client_list PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_SOURCE_DIR}/include
+	${JSONC_INCLUDE_DIRS}
+	${UCI_INCLUDE_DIRS}
+	${LIBEVENT_INCLUDE_DIRS}
+	${OPENSSL_INCLUDE_DIRS}
+	${MOSQUITTO_INCLUDE_DIRS}
+)
+target_link_libraries(bench_client_list pthread)
+
 set(src_apfreewifidog_no_main ${src_apfreewifidog})
 list(REMOVE_ITEM src_apfreewifidog_no_main main.c)
 
@@ -285,6 +303,31 @@ target_link_libraries(test_protocol_contracts PRIVATE
 	${CURL_LIBRARIES}
 )
 add_test(NAME protocol_contracts COMMAND test_protocol_contracts)
+
+set(src_test_prop_aw ${src_apfreewifidog_no_main})
+list(REMOVE_ITEM src_test_prop_aw dns_snoop.c ws_thread.c)
+
+add_executable(test_prop_aw
+	${CMAKE_SOURCE_DIR}/test/test_prop_aw.c
+	${src_test_prop_aw}
+	${fw_source}
+)
+target_include_directories(test_prop_aw PRIVATE
+	${CMAKE_CURRENT_SOURCE_DIR}
+	${CMAKE_SOURCE_DIR}/include
+	${JSONC_INCLUDE_DIRS}
+	${UCI_INCLUDE_DIRS}
+	${LIBEVENT_INCLUDE_DIRS}
+	${OPENSSL_INCLUDE_DIRS}
+	${MOSQUITTO_INCLUDE_DIRS}
+)
+target_link_libraries(test_prop_aw PRIVATE
+	${_test_wrap_flags}
+	${common_libs}
+	${fw_libs}
+	${CURL_LIBRARIES}
+)
+add_test(NAME prop_aw COMMAND test_prop_aw)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(

@@ -33,6 +33,7 @@ static unsigned char s_secret[SECRET_MAX];
 static size_t s_secret_len = 0;
 static int s_inited = 0;
 static portal_ticket_entry_t *s_store = NULL;
+static portal_ticket_entry_t *s_store_tail = NULL;
 static int s_store_count = 0;
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -167,14 +168,18 @@ portal_ticket_normalize_mac(const char *in, char *out, size_t out_len)
 static void
 store_gc_locked(time_t now)
 {
+    portal_ticket_entry_t *prev = NULL;
     portal_ticket_entry_t **pp = &s_store;
     while (*pp) {
         portal_ticket_entry_t *e = *pp;
         if (e->exp + PORTAL_TICKET_CLOCK_SKEW < now || e->used) {
             *pp = e->next;
+            if (e == s_store_tail)
+                s_store_tail = prev;
             free(e);
             s_store_count--;
         } else {
+            prev = e;
             pp = &e->next;
         }
     }
@@ -275,10 +280,23 @@ portal_ticket_cleanup(void)
         s_store = e->next;
         free(e);
     }
+    s_store_tail = NULL;
     s_store_count = 0;
     s_inited = 0;
     s_secret_len = 0;
     pthread_mutex_unlock(&s_lock);
+}
+
+static int
+is_safe_json_field(const char *s)
+{
+    if (!s)
+        return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\')
+            return 0;
+    }
+    return 1;
 }
 
 char *
@@ -290,6 +308,7 @@ portal_ticket_issue(const char *device_id, const char *gw_id,
     char nonce_hex[PORTAL_TICKET_TID_HEX_LEN + 1];
     char mac_n[PORTAL_TICKET_MAC_LEN];
     char payload[512];
+    int payload_len;
     char *payload_b64 = NULL;
     char *sig_b64 = NULL;
     char *blob = NULL;
@@ -303,6 +322,11 @@ portal_ticket_issue(const char *device_id, const char *gw_id,
 
     if (!device_id || !gw_id || !mac || !ip)
         return NULL;
+
+    if (!is_safe_json_field(device_id) || !is_safe_json_field(gw_id) || !is_safe_json_field(ip)) {
+        debug(LOG_ERR, "portal_ticket: invalid characters in ticket field");
+        return NULL;
+    }
 
     if (portal_ticket_normalize_mac(mac, mac_n, sizeof(mac_n)) != 0) {
         debug(LOG_ERR, "portal_ticket: invalid mac %s", mac);
@@ -323,14 +347,18 @@ portal_ticket_issue(const char *device_id, const char *gw_id,
     bytes_to_hex(nonce_raw, sizeof(nonce_raw), nonce_hex);
 
     /* compact JSON payload (order fixed for readability) */
-    snprintf(payload, sizeof(payload),
+    payload_len = snprintf(payload, sizeof(payload),
              "{\"v\":1,\"tid\":\"%s\",\"device_id\":\"%s\",\"gw_id\":\"%s\","
              "\"mac\":\"%s\",\"ip\":\"%s\",\"iat\":%ld,\"exp\":%ld,"
              "\"nonce\":\"%s\",\"scope\":\"%s\"}",
              tid_hex, device_id, gw_id, mac_n, ip,
              (long)now, (long)exp, nonce_hex, PORTAL_TICKET_SCOPE);
+    if (payload_len < 0 || payload_len >= (int)sizeof(payload)) {
+        debug(LOG_ERR, "portal_ticket: payload exceeds %zu-byte buffer", sizeof(payload));
+        return NULL;
+    }
 
-    payload_b64 = b64url_encode((const unsigned char *)payload, strlen(payload));
+    payload_b64 = b64url_encode((const unsigned char *)payload, (size_t)payload_len);
     if (!payload_b64)
         return NULL;
 
@@ -362,17 +390,27 @@ portal_ticket_issue(const char *device_id, const char *gw_id,
         pthread_mutex_lock(&s_lock);
         store_gc_locked(now);
         while (s_store_count >= store_max) {
-            /* drop oldest-ish: head of list */
+            /* FIFO: evict oldest ticket from head of list */
             portal_ticket_entry_t *old = s_store;
-            if (!old)
+            if (!old) {
+                s_store_tail = NULL;
+                s_store_count = 0;
                 break;
+            }
             s_store = old->next;
+            if (!s_store)
+                s_store_tail = NULL;
             free(old);
             s_store_count--;
         }
     }
-    entry->next = s_store;
-    s_store = entry;
+    entry->next = NULL;
+    if (s_store_tail) {
+        s_store_tail->next = entry;
+        s_store_tail = entry;
+    } else {
+        s_store = s_store_tail = entry;
+    }
     s_store_count++;
     pthread_mutex_unlock(&s_lock);
 
