@@ -37,7 +37,7 @@ _debug(const char *filename, int line, int level, const char *format, ...)
     sigset_t block_chld;
 
     /* Check if we should log this message based on debug level */
-    if (debugconf.debuglevel < level)
+    if (__atomic_load_n(&debugconf.debuglevel, __ATOMIC_RELAXED) < level)
         return;
 
     time(&ts);

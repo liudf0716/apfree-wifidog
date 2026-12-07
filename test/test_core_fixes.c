@@ -1513,7 +1513,7 @@ static void *
 tls_loopback_server_fn(void *arg)
 {
 	tls_srv_ctx_t *s = arg;
-	for (int i = 0; i < s->expected_accepts && !s->stop; i++) {
+	for (int i = 0; i < s->expected_accepts && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE); i++) {
 		int cfd = accept(s->listen_fd, NULL, NULL);
 		if (cfd < 0) break;
 		SSL *ssl = SSL_new(s->srv_ctx);
@@ -1587,17 +1587,17 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 	snprintf(req_str, sizeof(req_str),
 		 "GET /wifidog/portal/cache/%s?orig=aHR0cDovLzEyNy4wLjAuMS9zZWNyZXQucG5n HTTP/1.1\r\n"
 		 "Host: 127.0.0.1\r\nConnection: close\r\n\r\n", key);
-	g_origin_hits = 0;
+	__atomic_store_n(&g_origin_hits, 0, __ATOMIC_SEQ_CST);
 	http_roundtrip(pport, req_str, resp, sizeof(resp));
-	EXPECT_EQ_INT(g_origin_hits, 0, "unauthenticated ?orig= did not trigger origin SSRF fetch");
+	EXPECT_EQ_INT(__atomic_load_n(&g_origin_hits, __ATOMIC_ACQUIRE), 0, "unauthenticated ?orig= did not trigger origin SSRF fetch");
 	EXPECT_TRUE(strstr(resp, "404 ") != NULL, "?orig= cache miss returns 404");
 
 	/* 2. Pre-registered proactive HTTP download -> cached and served 200 */
 	EXPECT_EQ_INT(portal_cache_download("ch1", asset_url, 60), 0,
 		      "portal_cache_download scheduled async HTTP download");
-	for (int i = 0; i < 40 && g_origin_hits == 0; i++) usleep(10000);
+	for (int i = 0; i < 40 && __atomic_load_n(&g_origin_hits, __ATOMIC_ACQUIRE) == 0; i++) usleep(10000);
 	usleep(30000);
-	EXPECT_EQ_INT(g_origin_hits, 1, "proactive HTTP download fetched from origin");
+	EXPECT_EQ_INT(__atomic_load_n(&g_origin_hits, __ATOMIC_ACQUIRE), 1, "proactive HTTP download fetched from origin");
 
 	snprintf(req_str, sizeof(req_str),
 		 "GET /wifidog/portal/cache/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
@@ -1650,8 +1650,8 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 		    "queued portal client C received deferred 200 OK without UAF");
 
 	/* 2c. Synchronous portal_cache_download validation & make_request error paths (with debuglevel=LOG_DEBUG for UAF guard) */
-	int saved_dbg = debugconf.debuglevel;
-	debugconf.debuglevel = LOG_DEBUG;
+	int saved_dbg = __atomic_load_n(&debugconf.debuglevel, __ATOMIC_RELAXED);
+	__atomic_store_n(&debugconf.debuglevel, LOG_DEBUG, __ATOMIC_RELAXED);
 	EXPECT_EQ_INT(portal_cache_download("ch1", "ftp://127.0.0.1/bad.png", 60), -1,
 		      "synchronous invalid URL scheme returns -1 and cleans slot");
 	EXPECT_EQ_INT(portal_cache_download("ch1", "http://127.0.0.1:0/bad.png", 60), -1,
@@ -1664,7 +1664,7 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 		      "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.invalid:22199/bad.png", 60), 0,
 		      "overlong DNS label fails synchronously inside evhttp_make_request without ctx UAF");
 	usleep(40000);
-	debugconf.debuglevel = saved_dbg;
+	__atomic_store_n(&debugconf.debuglevel, saved_dbg, __ATOMIC_RELAXED);
 
 	/* 3. HTTPS portal_cache verification check (self-signed rejected when tls_insecure=0, accepted when 1) */
 	tls_srv_ctx_t *tsrv = start_loopback_tls_server(srv_cert_pem, srv_key_pem, 2);
@@ -1674,33 +1674,41 @@ test_portal_cache_security_and_https(const char *srv_cert_pem, const char *srv_k
 	char https_url[256], https_key[PORTAL_CACHE_KEY_LEN];
 	snprintf(https_url, sizeof(https_url), "https://127.0.0.1:%u/logo.png", tsrv->port);
 	portal_cache_make_key("ch1", https_url, https_key, sizeof(https_key));
+	snprintf(req_str, sizeof(req_str),
+		 "GET /wifidog/portal/cache/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+		 https_key);
 
 	LOCK_CONFIG();
 	config_get_config()->tls_insecure = 0;
 	UNLOCK_CONFIG();
 	EXPECT_EQ_INT(portal_cache_download("ch1", https_url, 60), 0, "schedule HTTPS fetch (tls_insecure=0)");
 	usleep(120000);
-	portal_cache_entry_t *e_strict = portal_cache_lookup(https_key);
-	EXPECT_TRUE(e_strict && e_strict->state != CACHE_READY,
+	resp[0] = '\0';
+	http_roundtrip(pport, req_str, resp, sizeof(resp));
+	EXPECT_TRUE(strstr(resp, "404 ") != NULL,
 		    "portal_cache HTTPS rejected untrusted self-signed cert when tls_insecure=0");
 
 	LOCK_CONFIG();
 	config_get_config()->tls_insecure = 1;
 	UNLOCK_CONFIG();
 	EXPECT_EQ_INT(portal_cache_download("ch1", https_url, 60), 0, "schedule HTTPS fetch (tls_insecure=1)");
+	int https_ok = 0;
 	for (int i = 0; i < 40; i++) {
-		portal_cache_entry_t *e_insec = portal_cache_lookup(https_key);
-		if (e_insec && e_insec->state == CACHE_READY) break;
+		resp[0] = '\0';
+		http_roundtrip(pport, req_str, resp, sizeof(resp));
+		if (strstr(resp, "200 OK") != NULL && strstr(resp, "HTTPS_DATA") != NULL) {
+			https_ok = 1;
+			break;
+		}
 		usleep(10000);
 	}
-	portal_cache_entry_t *e_insec = portal_cache_lookup(https_key);
-	EXPECT_TRUE(e_insec && e_insec->state == CACHE_READY,
+	EXPECT_TRUE(https_ok,
 		    "portal_cache HTTPS succeeded when tls_insecure=1");
 	LOCK_CONFIG();
 	config_get_config()->tls_insecure = 0;
 	UNLOCK_CONFIG();
 
-	tsrv->stop = 1;
+	__atomic_store_n(&tsrv->stop, 1, __ATOMIC_RELEASE);
 	int wake = tcp_connect_loopback(tsrv->port);
 	if (wake >= 0) close(wake);
 	pthread_join(tt, NULL);
@@ -1791,7 +1799,7 @@ test_tls_peer_and_hostname_verification(const char *ca_pem, const char *srv_cert
 	EXPECT_EQ_INT(try_tls_client_handshake(tsrv->port, NULL, "wrong.aw.test", 1), 0,
 		      "tls_insecure=1 allows compat bypass");
 
-	tsrv->stop = 1;
+	__atomic_store_n(&tsrv->stop, 1, __ATOMIC_RELEASE);
 	pthread_join(tt, NULL);
 	close(tsrv->listen_fd);
 	SSL_CTX_free(tsrv->srv_ctx);

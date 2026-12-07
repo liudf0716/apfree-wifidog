@@ -173,15 +173,15 @@ static inline uint32_t aw_bpf_gettime(void)
     return (uint32_t)ts.tv_sec;
 }
 
-static inline uint32_t calc_rate_estimator(struct traffic_stats *val, bool is_incoming)
+static inline uint32_t calc_rate_estimator_at(const struct traffic_stats *val, bool is_incoming, uint32_t now)
 {
-    uint32_t now = aw_bpf_gettime();
     uint32_t est_slot = now / RATE_ESTIMATOR;
     uint64_t prev_bytes = 0;
     uint64_t cur_bytes = 0;
     uint32_t elapsed = now % RATE_ESTIMATOR;
     uint32_t remain = RATE_ESTIMATOR - elapsed;
     uint64_t weighted_bytes = 0;
+    uint64_t rate = 0;
 
     if (!val) return 0;
 
@@ -189,7 +189,7 @@ static inline uint32_t calc_rate_estimator(struct traffic_stats *val, bool is_in
         if (val->incoming.est_slot == est_slot) {
             prev_bytes = val->incoming.prev_s_bytes;
             cur_bytes = val->incoming.cur_s_bytes;
-        } else if (val->incoming.est_slot == est_slot - 1) {
+        } else if (est_slot > 0 && val->incoming.est_slot == est_slot - 1) {
             prev_bytes = val->incoming.cur_s_bytes;
             cur_bytes = 0;
             elapsed = 0;
@@ -201,7 +201,7 @@ static inline uint32_t calc_rate_estimator(struct traffic_stats *val, bool is_in
         if (val->outgoing.est_slot == est_slot) {
             prev_bytes = val->outgoing.prev_s_bytes;
             cur_bytes = val->outgoing.cur_s_bytes;
-        } else if (val->outgoing.est_slot == est_slot - 1) {
+        } else if (est_slot > 0 && val->outgoing.est_slot == est_slot - 1) {
             prev_bytes = val->outgoing.cur_s_bytes;
             cur_bytes = 0;
             elapsed = 0;
@@ -212,7 +212,13 @@ static inline uint32_t calc_rate_estimator(struct traffic_stats *val, bool is_in
     }
 
     weighted_bytes = prev_bytes * remain + cur_bytes * elapsed;
-    return (uint32_t)((weighted_bytes * 8) / (RATE_ESTIMATOR * RATE_ESTIMATOR));
+    rate = (weighted_bytes * 8ULL) / (RATE_ESTIMATOR * RATE_ESTIMATOR);
+    return rate > UINT32_MAX ? UINT32_MAX : (uint32_t)rate;
+}
+
+static inline uint32_t calc_rate_estimator(struct traffic_stats *val, bool is_incoming)
+{
+    return calc_rate_estimator_at(val, is_incoming, aw_bpf_gettime());
 }
 
 #endif /* AW_BPF_COMPAT_H */

@@ -301,8 +301,12 @@ portal_cache_destroy(void)
 portal_cache_entry_t *
 portal_cache_lookup(const char *cache_key)
 {
+    portal_cache_entry_t *e;
     if (!cache_key || !g_cache_initialized) return NULL;
-    return find_entry_by_key(cache_key);
+    pthread_mutex_lock(&g_cache.lock);
+    e = find_entry_by_key(cache_key);
+    pthread_mutex_unlock(&g_cache.lock);
+    return e;
 }
 
 /* ---- Check validity ---- */
@@ -1092,7 +1096,7 @@ ev_http_callback_portal_cache(struct evhttp_request *req, void *arg)
     }
 
     pthread_mutex_lock(&g_cache.lock);
-    portal_cache_entry_t *entry = portal_cache_lookup(key);
+    portal_cache_entry_t *entry = find_entry_by_key(key);
 
     if (!entry || !portal_cache_is_valid(entry)) {
         /* Only pre-registered entries in CACHE_DOWNLOADING state can queue; never trigger ?orig= fetches */

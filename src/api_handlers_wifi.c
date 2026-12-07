@@ -10,6 +10,30 @@
 #include "wd_util.h"
 #include <uci.h>
 
+static void wifi_send_resp_error(api_transport_context_t *transport, json_object *j_resp,
+                                 int code, const char *msg)
+{
+    api_response_set_error(j_resp, code, msg);
+    send_json_response(transport, j_resp);
+    json_object_put(j_resp);
+}
+
+static void wifi_send_error(api_transport_context_t *transport, const char *resp_type,
+                            int code, const char *msg)
+{
+    wifi_send_resp_error(transport, api_response_new(resp_type), code, msg);
+}
+
+static void copy_uci_str(struct uci_context *ctx, struct uci_section *sec,
+                         const char *opt, char *dst, size_t dst_sz)
+{
+    const char *val = uci_lookup_option_string(ctx, sec, opt);
+    if (val) {
+        strncpy(dst, val, dst_sz - 1);
+        dst[dst_sz - 1] = '\0';
+    }
+}
+
 static int set_uci_config(const char *config_path, const char *value) {
     if (!config_path || !value) {
         debug(LOG_ERR, "Invalid parameters for UCI config");
@@ -116,10 +140,7 @@ void handle_get_wifi_info_request(json_object *j_req, api_transport_context_t *t
     struct uci_package *w_pkg = NULL;
     if (uci_open_package("wireless", &w_ctx, &w_pkg) != 0) {
         debug(LOG_ERR, "Failed to open UCI package: wireless");
-
-        api_response_set_error(j_response, 3001, "Failed to read wireless config");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        wifi_send_resp_error(transport, j_response, 3001, "Failed to read wireless config");
         return;
     }
 
@@ -143,32 +164,16 @@ void handle_get_wifi_info_request(json_object *j_req, api_transport_context_t *t
             }
             if (idx < 0) continue;
 
-            const char *type = uci_lookup_option_string(w_ctx, sec, "type");
-            const char *path = uci_lookup_option_string(w_ctx, sec, "path");
-            const char *band = uci_lookup_option_string(w_ctx, sec, "band");
             const char *channel = uci_lookup_option_string(w_ctx, sec, "channel");
-            const char *htmode = uci_lookup_option_string(w_ctx, sec, "htmode");
             const char *cell_density = uci_lookup_option_string(w_ctx, sec, "cell_density");
 
-            if (type) {
-                strncpy(devices[idx].type, type, sizeof(devices[idx].type) - 1);
-                devices[idx].type[sizeof(devices[idx].type) - 1] = '\0';
-            }
-            if (path) {
-                strncpy(devices[idx].path, path, sizeof(devices[idx].path) - 1);
-                devices[idx].path[sizeof(devices[idx].path) - 1] = '\0';
-            }
-            if (band) {
-                strncpy(devices[idx].band, band, sizeof(devices[idx].band) - 1);
-                devices[idx].band[sizeof(devices[idx].band) - 1] = '\0';
-            }
+            copy_uci_str(w_ctx, sec, "type", devices[idx].type, sizeof(devices[idx].type));
+            copy_uci_str(w_ctx, sec, "path", devices[idx].path, sizeof(devices[idx].path));
+            copy_uci_str(w_ctx, sec, "band", devices[idx].band, sizeof(devices[idx].band));
             if (channel) {
                 devices[idx].channel = atoi(channel);
             }
-            if (htmode) {
-                strncpy(devices[idx].htmode, htmode, sizeof(devices[idx].htmode) - 1);
-                devices[idx].htmode[sizeof(devices[idx].htmode) - 1] = '\0';
-            }
+            copy_uci_str(w_ctx, sec, "htmode", devices[idx].htmode, sizeof(devices[idx].htmode));
             if (cell_density) {
                 devices[idx].cell_density = atoi(cell_density);
             }
@@ -190,43 +195,15 @@ void handle_get_wifi_info_request(json_object *j_req, api_transport_context_t *t
             }
             if (idx < 0) continue;
 
-            const char *device = uci_lookup_option_string(w_ctx, sec, "device");
-            const char *mode = uci_lookup_option_string(w_ctx, sec, "mode");
-            const char *ssid = uci_lookup_option_string(w_ctx, sec, "ssid");
-            const char *key = uci_lookup_option_string(w_ctx, sec, "key");
-            const char *encryption = uci_lookup_option_string(w_ctx, sec, "encryption");
-            const char *network = uci_lookup_option_string(w_ctx, sec, "network");
-            const char *mesh_id = uci_lookup_option_string(w_ctx, sec, "mesh_id");
             const char *disabled = uci_lookup_option_string(w_ctx, sec, "disabled");
 
-            if (device) {
-                strncpy(interfaces[idx].device, device, sizeof(interfaces[idx].device) - 1);
-                interfaces[idx].device[sizeof(interfaces[idx].device) - 1] = '\0';
-            }
-            if (mode) {
-                strncpy(interfaces[idx].mode, mode, sizeof(interfaces[idx].mode) - 1);
-                interfaces[idx].mode[sizeof(interfaces[idx].mode) - 1] = '\0';
-            }
-            if (ssid) {
-                strncpy(interfaces[idx].ssid, ssid, sizeof(interfaces[idx].ssid) - 1);
-                interfaces[idx].ssid[sizeof(interfaces[idx].ssid) - 1] = '\0';
-            }
-            if (key) {
-                strncpy(interfaces[idx].key, key, sizeof(interfaces[idx].key) - 1);
-                interfaces[idx].key[sizeof(interfaces[idx].key) - 1] = '\0';
-            }
-            if (encryption) {
-                strncpy(interfaces[idx].encryption, encryption, sizeof(interfaces[idx].encryption) - 1);
-                interfaces[idx].encryption[sizeof(interfaces[idx].encryption) - 1] = '\0';
-            }
-            if (network) {
-                strncpy(interfaces[idx].network, network, sizeof(interfaces[idx].network) - 1);
-                interfaces[idx].network[sizeof(interfaces[idx].network) - 1] = '\0';
-            }
-            if (mesh_id) {
-                strncpy(interfaces[idx].mesh_id, mesh_id, sizeof(interfaces[idx].mesh_id) - 1);
-                interfaces[idx].mesh_id[sizeof(interfaces[idx].mesh_id) - 1] = '\0';
-            }
+            copy_uci_str(w_ctx, sec, "device", interfaces[idx].device, sizeof(interfaces[idx].device));
+            copy_uci_str(w_ctx, sec, "mode", interfaces[idx].mode, sizeof(interfaces[idx].mode));
+            copy_uci_str(w_ctx, sec, "ssid", interfaces[idx].ssid, sizeof(interfaces[idx].ssid));
+            copy_uci_str(w_ctx, sec, "key", interfaces[idx].key, sizeof(interfaces[idx].key));
+            copy_uci_str(w_ctx, sec, "encryption", interfaces[idx].encryption, sizeof(interfaces[idx].encryption));
+            copy_uci_str(w_ctx, sec, "network", interfaces[idx].network, sizeof(interfaces[idx].network));
+            copy_uci_str(w_ctx, sec, "mesh_id", interfaces[idx].mesh_id, sizeof(interfaces[idx].mesh_id));
             if (disabled) {
                 interfaces[idx].disabled = atoi(disabled);
             }
@@ -363,6 +340,14 @@ void handle_get_wifi_info_request(json_object *j_req, api_transport_context_t *t
 
 static char *select_radio_by_band(const char *band_pref);
 
+static char *select_radio_or_default(const char *band) {
+    char *device = select_radio_by_band(band);
+    if (!device) {
+        device = strdup(strcmp(band, "5g") == 0 ? "radio1" : "radio0");
+    }
+    return device;
+}
+
 static void wifi_copy_json_str(json_object *src, json_object *dst, const char *key) {
     json_object *tmp = NULL;
     if (json_object_object_get_ex(src, key, &tmp) && json_object_is_type(tmp, json_type_string)) {
@@ -468,15 +453,10 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
     json_object *j_networks = json_object_new_array();
 
     /* Select radio dynamically via select_radio_by_band(); fall back to legacy names. */
-    char *device = select_radio_by_band(band);
+    char *device = select_radio_or_default(band);
     if (!device) {
-        device = strdup(strcmp(band, "5g") == 0 ? "radio1" : "radio0");
-    }
-    if (!device) {
-        api_response_set_error(j_response, 3001, "Failed to select scan device");
-        send_json_response(transport, j_response);
         json_object_put(j_networks);
-        json_object_put(j_response);
+        wifi_send_resp_error(transport, j_response, 3001, "Failed to select scan device");
         return;
     }
 
@@ -484,10 +464,8 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
     char *out = wifi_run_iwinfo_scan(device);
     free(device);
     if (!out) {
-        api_response_set_error(j_response, 3000, "Failed to invoke ubus iwinfo scan");
-        send_json_response(transport, j_response);
         json_object_put(j_networks);
-        json_object_put(j_response);
+        wifi_send_resp_error(transport, j_response, 3000, "Failed to invoke ubus iwinfo scan");
         return;
     }
 
@@ -500,10 +478,8 @@ void handle_scan_wifi_request(json_object *j_req, api_transport_context_t *trans
     json_object *j_scan = json_tokener_parse(out);
     free(out);
     if (!j_scan) {
-        api_response_set_error(j_response, 3000, "Failed to parse ubus iwinfo JSON output");
-        send_json_response(transport, j_response);
         json_object_put(j_networks);
-        json_object_put(j_response);
+        wifi_send_resp_error(transport, j_response, 3000, "Failed to parse ubus iwinfo JSON output");
         return;
     }
 
@@ -840,10 +816,7 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
     // Validate required SSID
     json_object *j_ssid = json_object_object_get(j_req, "ssid");
     if (!j_ssid || !json_object_is_type(j_ssid, json_type_string)) {
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 1000, "Missing required 'ssid' parameter");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 1000, "Missing required 'ssid' parameter");
         return;
     }
     const char *ssid = json_object_get_string(j_ssid);
@@ -858,54 +831,38 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
     const char *key = NULL; json_object *j_key = json_object_object_get(j_req, "key");
     if (j_key && json_object_is_type(j_key, json_type_string)) key = json_object_get_string(j_key);
 
-    const char *band = "2g"; json_object *j_band = json_object_object_get(j_req, "band");
-    if (j_band && json_object_is_type(j_band, json_type_string)) {
-        const char *b = json_object_get_string(j_band);
-        if (b && (strcmp(b, "5g") == 0 || strcmp(b, "2g") == 0)) band = b;
-    }
+    const char *band = wifi_extract_scan_band(j_req);
 
     int apply = 1; json_object *j_apply = json_object_object_get(j_req, "apply");
     if (j_apply && json_object_is_type(j_apply, json_type_boolean)) apply = json_object_get_boolean(j_apply);
 
     // Validate encryption/key semantics
     if (encryption && strcmp(encryption, "none") == 0 && key) {
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 1002, "'key' must not be provided when encryption is 'none'");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 1002,
+                        "'key' must not be provided when encryption is 'none'");
         return;
     }
     if (encryption && (strncmp(encryption, "psk", 3) == 0 || strcmp(encryption, "sae") == 0) && !key) {
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 1002, "'key' is required for WPA-PSK/SAE encryption");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 1002,
+                        "'key' is required for WPA-PSK/SAE encryption");
         return;
     }
 
     // Ensure wwan exists
     if (ensure_wwan_interface() != 0) {
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3001, "Failed to ensure 'wwan' network interface");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3001,
+                        "Failed to ensure 'wwan' network interface");
         return;
     }
 
     // Select radio dynamically
-    char *radio = select_radio_by_band(band);
-    if (!radio) {
-        // Fallback: reasonable names
-        radio = strdup(strcmp(band, "5g") == 0 ? "radio1" : "radio0");
-    }
+    char *radio = select_radio_or_default(band);
 
     // Remove existing STA ifaces
     if (remove_existing_sta_iface() != 0) {
         free(radio);
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3000, "Failed to remove existing STA interfaces");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3000,
+                        "Failed to remove existing STA interfaces");
         return;
     }
 
@@ -915,10 +872,8 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
     struct uci_package *w_pkg = NULL;
     if (uci_open_package("wireless", &w_ctx, &w_pkg) != 0) {
         free(radio);
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3001, "Failed to open wireless package");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3001,
+                        "Failed to open wireless package");
         return;
     }
 
@@ -930,10 +885,8 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
     if (uci_lookup_ptr(w_ctx, &sec_ptr, sec_expr, true) != UCI_OK || uci_set(w_ctx, &sec_ptr) != UCI_OK || !sec_ptr.s) {
         uci_close_package(w_ctx, w_pkg);
         free(radio);
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3000, "Failed to create named wireless section wifinet4");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3000,
+                        "Failed to create named wireless section wifinet4");
         return;
     }
 
@@ -961,10 +914,8 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
         }
         uci_close_package(w_ctx, w_pkg);
         free(radio);
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3000, "Failed to apply wireless settings");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3000,
+                        "Failed to apply wireless settings");
         return;
     }
 
@@ -975,10 +926,8 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
         }
         uci_close_package(w_ctx, w_pkg);
         free(radio);
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3000, "Failed to enforce mesh disabled state");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3000,
+                        "Failed to enforce mesh disabled state");
         return;
     }
 
@@ -989,10 +938,8 @@ void handle_set_wifi_relay_request(json_object *j_req, api_transport_context_t *
         }
         uci_close_package(w_ctx, w_pkg);
         free(radio);
-        json_object *j_err = api_response_new("set_wifi_sta_response");
-        api_response_set_error(j_err, 3000, "Failed to commit UCI changes");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "set_wifi_sta_response", 3000,
+                        "Failed to commit UCI changes");
         return;
     }
 
@@ -1028,35 +975,23 @@ void handle_delete_wifi_relay_request(json_object *j_req, api_transport_context_
 
     // Remove existing STA/relay interfaces
     if (remove_existing_sta_iface() != 0) {
-        json_object *j_err = api_response_new("delete_wifi_relay_response");
-        api_response_set_error(j_err, 3000, "Failed to remove existing STA interfaces");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "delete_wifi_relay_response", 3000, "Failed to remove existing STA interfaces");
         return;
     }
 
     if (enforce_mesh_iface_disabled() != 0) {
-        json_object *j_err = api_response_new("delete_wifi_relay_response");
-        api_response_set_error(j_err, 3000, "Failed to enforce mesh disabled state");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "delete_wifi_relay_response", 3000, "Failed to enforce mesh disabled state");
         return;
     }
 
     if (remove_wwan_interface() != 0) {
-        json_object *j_err = api_response_new("delete_wifi_relay_response");
-        api_response_set_error(j_err, 3000, "Failed to remove network.wwan interface");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "delete_wifi_relay_response", 3000, "Failed to remove network.wwan interface");
         return;
     }
 
     // Commit wireless changes
     if (uci_commit_package_by_name("wireless") != 0) {
-        json_object *j_err = api_response_new("delete_wifi_relay_response");
-        api_response_set_error(j_err, 3000, "Failed to commit wireless changes");
-        send_json_response(transport, j_err);
-        json_object_put(j_err);
+        wifi_send_error(transport, "delete_wifi_relay_response", 3000, "Failed to commit wireless changes");
         return;
     }
 
@@ -1092,6 +1027,23 @@ void handle_delete_wifi_relay_request(json_object *j_req, api_transport_context_
     json_object_put(j_resp);
 }
 
+static void set_wifi_uci_str_opt(json_object *j_obj, const char *json_key,
+                                 const char *sec_name, const char *uci_opt,
+                                 const char *err_ctx, int *success,
+                                 char *error_msg, size_t err_sz)
+{
+    json_object *j_value = NULL;
+    if (!json_object_object_get_ex(j_obj, json_key, &j_value))
+        return;
+
+    char config_path[128];
+    snprintf(config_path, sizeof(config_path), "wireless.%s.%s", sec_name, uci_opt);
+    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
+        *success = 0;
+        snprintf(error_msg, err_sz, "Failed to set %s for %s", uci_opt, err_ctx);
+    }
+}
+
 void handle_set_wifi_info_request(json_object *j_req, api_transport_context_t *transport) {
     json_object *j_response = api_response_new("set_wifi_info_response");
     json_object *j_resp_data = api_response_get_data(j_response);
@@ -1099,9 +1051,7 @@ void handle_set_wifi_info_request(json_object *j_req, api_transport_context_t *t
 
     if (!json_object_object_get_ex(j_req, "data", &j_data)) {
         debug(LOG_ERR, "Set wifi info request missing 'data' field");
-        api_response_set_error(j_response, 1000, "Missing 'data' field");
-        send_json_response(transport, j_response);
-        json_object_put(j_response);
+        wifi_send_resp_error(transport, j_response, 1000, "Missing 'data' field");
         return;
     }
 
@@ -1118,25 +1068,10 @@ void handle_set_wifi_info_request(json_object *j_req, api_transport_context_t *t
         debug(LOG_INFO, "Configuring radio: %s", radio_name);
 
         // Configure radio device settings
+        set_wifi_uci_str_opt(j_radio_config, "channel", radio_name, "channel", radio_name, &success, error_msg, sizeof(error_msg));
+        set_wifi_uci_str_opt(j_radio_config, "htmode", radio_name, "htmode", radio_name, &success, error_msg, sizeof(error_msg));
+
         json_object *j_value;
-        if (json_object_object_get_ex(j_radio_config, "channel", &j_value)) {
-            char config_path[128];
-            snprintf(config_path, sizeof(config_path), "wireless.%s.channel", radio_name);
-            if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                success = 0;
-                snprintf(error_msg, sizeof(error_msg), "Failed to set channel for %s", radio_name);
-            }
-        }
-
-        if (json_object_object_get_ex(j_radio_config, "htmode", &j_value)) {
-            char config_path[128];
-            snprintf(config_path, sizeof(config_path), "wireless.%s.htmode", radio_name);
-            if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                success = 0;
-                snprintf(error_msg, sizeof(error_msg), "Failed to set htmode for %s", radio_name);
-            }
-        }
-
         if (json_object_object_get_ex(j_radio_config, "cell_density", &j_value)) {
             char config_path[128];
             snprintf(config_path, sizeof(config_path), "wireless.%s.cell_density", radio_name);
@@ -1175,55 +1110,13 @@ void handle_set_wifi_info_request(json_object *j_req, api_transport_context_t *t
                 }
 
                 // Configure interface properties
-                if (json_object_object_get_ex(j_interface, "mode", &j_value)) {
-                    snprintf(config_path, sizeof(config_path), "wireless.%s.mode", interface_name);
-                    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                        success = 0;
-                        snprintf(error_msg, sizeof(error_msg), "Failed to set mode for interface %s", interface_name);
-                    }
+                static const char *const iface_opts[] = { "mode", "ssid", "key", "encryption", "network", "mesh_id" };
+                char err_ctx[96];
+                snprintf(err_ctx, sizeof(err_ctx), "interface %s", interface_name);
+                for (size_t k = 0; k < sizeof(iface_opts) / sizeof(iface_opts[0]); k++) {
+                    set_wifi_uci_str_opt(j_interface, iface_opts[k], interface_name, iface_opts[k],
+                                         err_ctx, &success, error_msg, sizeof(error_msg));
                 }
-
-                if (json_object_object_get_ex(j_interface, "ssid", &j_value)) {
-                    snprintf(config_path, sizeof(config_path), "wireless.%s.ssid", interface_name);
-                    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                        success = 0;
-                        snprintf(error_msg, sizeof(error_msg), "Failed to set SSID for interface %s", interface_name);
-                    }
-                }
-
-                if (json_object_object_get_ex(j_interface, "key", &j_value)) {
-                    snprintf(config_path, sizeof(config_path), "wireless.%s.key", interface_name);
-                    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                        success = 0;
-                        snprintf(error_msg, sizeof(error_msg), "Failed to set key for interface %s", interface_name);
-                    }
-                }
-
-                if (json_object_object_get_ex(j_interface, "encryption", &j_value)) {
-                    snprintf(config_path, sizeof(config_path), "wireless.%s.encryption", interface_name);
-                    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                        success = 0;
-                        snprintf(error_msg, sizeof(error_msg), "Failed to set encryption for interface %s", interface_name);
-                    }
-                }
-
-                if (json_object_object_get_ex(j_interface, "network", &j_value)) {
-                    snprintf(config_path, sizeof(config_path), "wireless.%s.network", interface_name);
-                    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                        success = 0;
-                        snprintf(error_msg, sizeof(error_msg), "Failed to set network for interface %s", interface_name);
-                    }
-                }
-
-                if (json_object_object_get_ex(j_interface, "mesh_id", &j_value)) {
-                    snprintf(config_path, sizeof(config_path), "wireless.%s.mesh_id", interface_name);
-                    if (set_uci_config(config_path, json_object_get_string(j_value)) != 0) {
-                        success = 0;
-                        snprintf(error_msg, sizeof(error_msg), "Failed to set mesh_id for interface %s", interface_name);
-                    }
-                }
-
-
 
                 if (json_object_object_get_ex(j_interface, "disabled", &j_value)) {
                     snprintf(config_path, sizeof(config_path), "wireless.%s.disabled", interface_name);

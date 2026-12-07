@@ -1955,23 +1955,29 @@ __add_ip_2_domain(t_domain_trusted *dt, const char *ip)
 static int
 wildcard_query_matches(const char *query_name, const char *domain_pattern)
 {
-	if (!query_name || !domain_pattern)
+	if (!query_name || !domain_pattern || query_name[0] == '\0' || domain_pattern[0] == '\0')
+		return 0;
+	if (query_name[0] == '.')
 		return 0;
 	if (strncasecmp(domain_pattern, "*.", 2) == 0) {
+		const char *suffix = domain_pattern + 1;
+		size_t suffix_len = strlen(suffix);
+		if (suffix_len < 2 || suffix[1] == '.')
+			return 0;
 		if (strcasecmp(query_name, domain_pattern + 2) == 0)
 			return 1;
-		const char *suffix = domain_pattern + 1;
 		size_t query_len = strlen(query_name);
-		size_t suffix_len = strlen(suffix);
-		return (query_len >= suffix_len && suffix_len > 0 &&
+		return (query_len > suffix_len &&
 			strcasecmp(query_name + query_len - suffix_len, suffix) == 0);
 	}
 	if (domain_pattern[0] == '.') {
+		size_t pattern_len = strlen(domain_pattern);
+		if (pattern_len < 2 || domain_pattern[1] == '.')
+			return 0;
 		if (strcasecmp(query_name, domain_pattern + 1) == 0)
 			return 1;
 		size_t query_len = strlen(query_name);
-		size_t pattern_len = strlen(domain_pattern);
-		return (query_len >= pattern_len && pattern_len > 0 &&
+		return (query_len > pattern_len &&
 			strcasecmp(query_name + query_len - pattern_len, domain_pattern) == 0);
 	}
 	return strcasecmp(query_name, domain_pattern) == 0;
