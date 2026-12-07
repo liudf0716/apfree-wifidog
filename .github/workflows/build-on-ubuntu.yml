@@ -26,12 +26,13 @@ jobs:
 
     steps:
     - name: Checkout changes
-      uses: actions/checkout@v4
+      uses: actions/checkout@v6
 
     - name: install other depend lib
       run: |
         sudo apt-get update -y
         sudo apt-get install -y \
+          pkg-config \
           libjson-c-dev \
           libevent-dev \
           libssl-dev \
@@ -44,39 +45,54 @@ jobs:
 
     - name: install libubox for apfree wifidog
       run: |
-        git clone https://github.com/liudf0716/libubox.git
-        cd libubox
-        cmake .
-        make
-        sudo make install
+        git clone --depth 1 https://github.com/liudf0716/libubox.git "${RUNNER_TEMP:-/tmp}/libubox"
+        cmake -S "${RUNNER_TEMP:-/tmp}/libubox" -B "${RUNNER_TEMP:-/tmp}/libubox-build" \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.10 \
+          -DCMAKE_INSTALL_PREFIX=/usr/local \
+          -DBUILD_LUA=OFF \
+          -DBUILD_EXAMPLES=OFF
+        cmake --build "${RUNNER_TEMP:-/tmp}/libubox-build" -j"$(nproc)"
+        sudo cmake --install "${RUNNER_TEMP:-/tmp}/libubox-build"
+        sudo ldconfig
 
     - name: install uci for apfree wifidog
       run: |
-        git clone https://github.com/liudf0716/uci.git
-        cd uci
-        cmake .
-        make
-        sudo make install
+        git clone --depth 1 https://github.com/liudf0716/uci.git "${RUNNER_TEMP:-/tmp}/uci"
+        cmake -S "${RUNNER_TEMP:-/tmp}/uci" -B "${RUNNER_TEMP:-/tmp}/uci-build" \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.10 \
+          -DCMAKE_INSTALL_PREFIX=/usr/local \
+          -DCMAKE_PREFIX_PATH=/usr/local \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DBUILD_LUA=OFF
+        cmake --build "${RUNNER_TEMP:-/tmp}/uci-build" -j"$(nproc)"
+        sudo cmake --install "${RUNNER_TEMP:-/tmp}/uci-build"
+        sudo ldconfig
 
     - name: install iptables lib for apfree wifidog
       if: ${{ github.event.inputs.firewall == 'fw3' }}
       run: |
-        git clone https://github.com/liudf0716/iptables-apfree-wifidog.git
-        cd iptables-apfree-wifidog
+        sudo apt-get install -y autoconf automake libtool
+        git clone --depth 1 https://github.com/liudf0716/iptables-apfree-wifidog.git "${RUNNER_TEMP:-/tmp}/iptables-apfree-wifidog"
+        cd "${RUNNER_TEMP:-/tmp}/iptables-apfree-wifidog"
         ./autogen.sh
         ./configure --disable-nftables
-        make
+        make -j"$(nproc)"
         sudo make install
+        sudo ldconfig
 
     - name: compile and test apfree-wifidog
+      env:
+        FIREWALL: ${{ github.event.inputs.firewall || 'fw4' }}
       run: |
-        if [ "${{ github.event.inputs.firewall }}" = "fw3" ]; then
-          cmake -S . -B build -DAW_FW3=ON
-          cmake --build build -j4
+        if [ "$FIREWALL" = "fw3" ]; then
+          cmake -S . -B build -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DAW_FW3=ON
+          cmake --build build -j"$(nproc)"
         else
-          cmake -S . -B build -DBUILD_TESTING=ON
-          cmake --build build -j4
+          cmake -S . -B build -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DBUILD_TESTING=ON
+          cmake --build build -j"$(nproc)"
           ctest --test-dir build --output-on-failure
         fi
         ldd build/src/wifidogx
+        if ldd build/src/wifidogx | grep -q "not found"; then exit 1; fi
         ldd build/src/wdctlx
+        if ldd build/src/wdctlx | grep -q "not found"; then exit 1; fi

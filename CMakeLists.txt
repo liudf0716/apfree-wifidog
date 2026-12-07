@@ -184,8 +184,9 @@ function(build_and_install_libubox)
     
     # Build and install
     message(STATUS "Building libubox...")
+    file(REMOVE "${LIBUBOX_BUILD_DIR}/CMakeCache.txt")
     execute_process(
-      COMMAND cmake -DCMAKE_INSTALL_PREFIX=${LIBUBOX_INSTALL_PREFIX} -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF .
+      COMMAND cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.10 -DCMAKE_INSTALL_PREFIX=${LIBUBOX_INSTALL_PREFIX} -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF .
       WORKING_DIRECTORY ${LIBUBOX_BUILD_DIR}
       RESULT_VARIABLE CMAKE_RESULT
     )
@@ -255,8 +256,9 @@ function(build_and_install_libuci)
     
     # Build and install
     message(STATUS "Building libuci...")
+    file(REMOVE "${LIBUCI_BUILD_DIR}/CMakeCache.txt")
     execute_process(
-      COMMAND cmake -DCMAKE_INSTALL_PREFIX=${LIBUCI_INSTALL_PREFIX} -DCMAKE_PREFIX_PATH=${LIBUCI_INSTALL_PREFIX} -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF .
+      COMMAND cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.10 -DCMAKE_INSTALL_PREFIX=${LIBUCI_INSTALL_PREFIX} -DCMAKE_PREFIX_PATH=${LIBUCI_INSTALL_PREFIX} -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_LUA=OFF .
       WORKING_DIRECTORY ${LIBUCI_BUILD_DIR}
       RESULT_VARIABLE CMAKE_RESULT
     )
@@ -399,6 +401,8 @@ if(NOT UCI_INCLUDE_DIRS)
     if(AW_AUTO_INSTALL_DEPS)
         message(STATUS "UCI headers not found. Attempting to build and install from source...")
         build_and_install_libuci()
+        unset(UCI_INCLUDE_DIRS CACHE)
+        unset(UCI_LIBRARIES CACHE)
         find_path(UCI_INCLUDE_DIRS uci.h HINTS /usr/local/include /usr/include)
     endif()
     if(NOT UCI_INCLUDE_DIRS)
