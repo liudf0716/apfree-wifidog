@@ -388,7 +388,11 @@ main(int argc, char **argv) {
                 }
                 
                 char *server_bpf_cmd = NULL;
-                asprintf(&server_bpf_cmd, "bpf_%s", type);
+                if (asprintf(&server_bpf_cmd, "bpf_%s", type) < 0) {
+                    fprintf(stderr, "Error: Failed to allocate server BPF command\n");
+                    free(bpf_param);
+                    return -1;
+                }
                 handle_command(server_bpf_cmd, bpf_param);
                 free(server_bpf_cmd);
                 free(bpf_param);

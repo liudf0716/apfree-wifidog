@@ -317,7 +317,7 @@ schedule_work_cb(evutil_socket_t fd, short event, void *arg) {
 	
 	// Execute domain parsing on first run or every update_domain_interval times
 	if (first_run || (config_get_config()->update_domain_interval > 0 && 
-		update_domain_interval >= config_get_config()->update_domain_interval)) {
+		update_domain_interval >= (uint32_t)config_get_config()->update_domain_interval)) {
 		// reparse trusted domain and refresh its firewall rule
 		parse_user_trusted_domain_list();
 		parse_inner_trusted_domain_list();

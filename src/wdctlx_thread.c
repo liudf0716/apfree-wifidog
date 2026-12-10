@@ -128,7 +128,7 @@ static struct wdctl_command {
 static void 
 wdctl_cmd_process(struct bufferevent *bev, const char *req)
 {
-    for (int i = 0; i < ARRAYLEN(wdctl_cmd); i++) {
+    for (size_t i = 0; i < ARRAYLEN(wdctl_cmd); i++) {
         size_t cmdlen = strlen(wdctl_cmd[i].command);
         if (!strncmp(wdctl_cmd[i].command, req, cmdlen) &&
             (req[cmdlen] == '\0' || req[cmdlen] == '\n' || req[cmdlen] == '\r' || req[cmdlen] == ' ')) {
@@ -939,7 +939,8 @@ wdctl_user_auth(struct bufferevent *fd, const char *json_value)
     }
 
     // iterate over the user array
-    for (int i = 0; i < json_object_array_length(user_array); i++) {
+    size_t user_count = (size_t)json_object_array_length(user_array);
+    for (size_t i = 0; i < user_count; i++) {
         json_object *user = json_object_array_get_idx(user_array, i);
         if (!user) {
             debug(LOG_ERR, "User array is empty");

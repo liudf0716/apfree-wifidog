@@ -276,7 +276,7 @@ generate_sec_websocket_accept(const char *key, char *accept, size_t length)
 	int ret = snprintf(key_guid, sizeof(key_guid), "%s%s", key, WS_GUID);
 	
 	// Check for truncation or error
-	if (ret < 0 || ret >= sizeof(key_guid)) {
+	if (ret < 0 || (size_t)ret >= sizeof(key_guid)) {
 		debug(LOG_ERR, "WebSocket key concatenation failed or truncated: ret=%d", ret);
 		accept[0] = '\0';
 		return;
