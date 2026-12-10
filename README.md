@@ -28,7 +28,7 @@
 </p>
 
 <p align="center">
-  🌍 <a href="README.md">English</a> | 🇨🇳 <a href="README-zh.md">中文</a> | 📑 <a href="AUTH_SERVER_API_EN.md">Auth Server API</a>
+  🌍 <a href="README.md">English</a> | 🇨🇳 <a href="README-zh.md">中文</a> | 📑 <a href="doc/AUTH_SERVER_API_EN.md">Auth Server API</a>
 </p>
 
 ---
@@ -132,7 +132,7 @@ wdctlx apfree user_list    # List online users
 - **Firewall integration** via `iptables` (with nftables support).  
 - **Auth flow**: Redirect → Auth Server → Firewall update → Internet access.  
 
-📑 See [Auth Server API](AUTH_SERVER_API_EN.md) for protocol details.
+📑 See [Auth Server API](doc/AUTH_SERVER_API_EN.md) for protocol details.
 
 ---
 

@@ -9,7 +9,7 @@
 [![OpenWRT](https://img.shields.io/badge/Platform-%20OpenWRT%20-brightgreen.svg?style=plastic)](https://github.com/openwrt) 
 [![Join the QQ Group](https://img.shields.io/badge/chat-qq%20group-brightgreen.svg)](https://jq.qq.com/?_wv=1027&k=4ADDSev)
 
-[English Version](README.md) | [中文版本](README-zh.md) | [认证服务器API](AUTH_SERVER_API_ZH.md)
+[English Version](README.md) | [中文版本](README-zh.md) | [认证服务器API](doc/AUTH_SERVER_API_ZH.md)
 
 ## ApFree WiFiDog: 高性能 HTTP(S) 认证门户解决方案
 
@@ -172,7 +172,7 @@ ApFree WiFiDog 附带一个名为 `wdctlx` (WiFiDog Control) 的命令行实用�
 
 对于希望将 ApFree WiFiDog 与自定义认证服务器集成，或希望详细了解通信协议的开发人员，我们提供了专门的 API 文档。该文档概述了 WiFiDog 与认证服务器之间通信所使用的 Ping (心跳)、Counters (计数器 V2) 和 WebSocket 接口。
 
-[查看认证服务器API文档 (中文)](AUTH_SERVER_API_ZH.md)
+[查看认证服务器API文档 (中文)](doc/AUTH_SERVER_API_ZH.md)
 
 ### 在云认证模式下使用 ApFree WiFiDog
 
