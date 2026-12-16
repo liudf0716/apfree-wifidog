@@ -136,6 +136,9 @@ install(TARGETS wifidogx wdctlx
 )
 
 if(BUILD_TESTING)
+add_executable(test_bpf_abi ${CMAKE_SOURCE_DIR}/test/test_bpf_abi.c)
+add_test(NAME bpf_abi COMMAND test_bpf_abi)
+
 add_executable(test_review_fixes
 	${CMAKE_SOURCE_DIR}/test/test_review_fixes.c
 	util.c

@@ -102,13 +102,14 @@ struct rate_limit {
     uint64_t tokens;
 };
 
+/* Match the BPF map value alignment on 32-bit userspace as well. */
 struct traffic_stats {
     struct counters incoming;
     struct counters outgoing;
     struct rate_limit incoming_rate_limit;
     struct rate_limit outgoing_rate_limit;
     struct aw_time_rule time_rule;
-};
+} __attribute__((aligned(8)));
 
 _Static_assert(sizeof(struct traffic_stats) == 176, "struct traffic_stats must match aw-bpf map value size (176 bytes)");
 
@@ -125,7 +126,7 @@ struct qos_limit_cfg {
     struct qos_rate_limit incoming;
     struct qos_rate_limit outgoing;
     struct aw_time_rule time_rule;
-};
+} __attribute__((aligned(8)));
 
 _Static_assert(sizeof(struct qos_limit_cfg) == 88, "struct qos_limit_cfg size mismatch");
 
